@@ -5,6 +5,7 @@ own stack on top. The API runs this file as a separate process per operation:
 
     python provision.py start|stop <world> [--result FILE]
     python provision.py base            # apply changes to the shared base
+    python provision.py backups         # create the backup bucket
 """
 import argparse
 import fcntl
@@ -228,7 +229,7 @@ def stop(world: World) -> dict:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["start", "stop", "base"])
+    parser.add_argument("action", choices=["start", "stop", "base", "backups"])
     parser.add_argument("world", nargs="?", default=DEFAULT_WORLD)
     parser.add_argument("--result", type=Path)
     args = parser.parse_args()
@@ -237,6 +238,11 @@ def main():
         if args.action == "base":
             ensure_base(update=True)
             result = {"message": "Base updated"}
+        elif args.action == "backups":
+            from infrastructure.storage.backups import backups_program
+
+            open_stack("backups", backups_program).up(on_output=print)
+            result = {"message": "Backup bucket ready"}
         else:
             world = load_worlds()[args.world]
             if world.external:

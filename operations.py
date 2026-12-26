@@ -51,18 +51,18 @@ def _run(world: World, operation: Operation) -> None:
     try:
         if operation.action == "stop":
             mod_link.prepare_stop(world.name)
-        operation.result = _provision(operation.action, world.name)
+        operation.result = provision(operation.action, world.name)
     except Exception as e:
         operation.result = {"error": str(e)}
     finally:
         operation.done.set()
 
 
-def _provision(action: str, name: str) -> dict:
+def provision(action: str, *args: str) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         result = Path(tmp) / "result.json"
         script = Path(__file__).with_name("provision.py")
-        process = subprocess.run([sys.executable, str(script), action, name, "--result", str(result)])
+        process = subprocess.run([sys.executable, str(script), action, *args, "--result", str(result)])
         if not result.exists():
             return {"error": f"{action} was interrupted (exit code {process.returncode})"}
         return json.loads(result.read_text())

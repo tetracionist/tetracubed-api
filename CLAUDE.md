@@ -29,11 +29,12 @@ Pulumi state and secrets come from **Pulumi Cloud / ESC** (`tetracubed-api/dev`)
 | `operations.py` | Runs `provision.py` as a background process, one operation per world |
 | `provision.py` | Pulumi programs, plus start/stop |
 | `mod_link.py` | Reports from, and commands to, the `tetracubed-core` mod |
+| `backups.py` | S3 backups for servers hosted elsewhere, uploaded by the mod |
 | `infrastructure/` | Pulumi components and dynamic providers |
 
 **Why a process per operation:** Pulumi calls block for many minutes, and separate processes keep one world's settings from leaking into another. Operation state is in memory, so run a single uvicorn worker. Restarting the API (a deploy does this) kills any start/stop in progress.
 
-**Stacks:** `base` holds the network, cluster and roles and is never destroyed. Each world is `world-<name>`. `PULUMI_STACK_NAME` (default `dev`) is the old single stack: `/stop` on the default world still cleans it up, and `/start` won't run alongside it.
+**Stacks:** `base` holds the network, cluster and roles and is never destroyed. `backups` holds the backup bucket (protected, created automatically the first time a backup is due). Each world is `world-<name>`. `PULUMI_STACK_NAME` (default `dev`) is the old single stack: `/stop` on the default world still cleans it up, and `/start` won't run alongside it.
 
 ### Lifecycle
 
@@ -59,6 +60,15 @@ Rules that protect world data:
 ### Worlds
 
 Settings resolve as `worlds.json`, then environment variable, then ESC (`config/config.py`). The default world keeps `s3_prefix: "/"`, its original place at the top of the bucket; others default to `/worlds/<name>/`. Only paths in `SAVED_PATHS` (`infrastructure/data/datasync.py`) survive a stop. `external: true` is a server hosted elsewhere that only reports in through the mod.
+
+### Backups
+
+Set `backup_hours` on a world to turn them on. The API asks the mod for a backup when one is due and someone has played, then issues presigned links per 32 MB part, so other people's servers never hold AWS keys. Rules worth keeping:
+- An upload is accepted only if the API asked for it, so a leaked mod token can't push out good backups.
+- Old backups are removed by count (7 daily, 4 weekly), never by age, and only after a new one is verified.
+- AWS keys come from opening the ESC environment, which must expose `AWS_ACCESS_KEY_ID` etc. as `environmentVariables`. Its role needs to manage the bucket (`tetracubed-backups-*`) and its objects.
+
+Restoring is manual: `GET /worlds/<name>/backups/<backup>` returns a download link; steps are in the mod's README.
 
 The `/tetracubed/*` endpoints are for the current Discord bot: default world only, and they wait for the result.
 

@@ -60,7 +60,7 @@ def receive(world: World, report: Report) -> list[dict]:
             waiting.set()
     # One post per report keeps messages in order. Discord allows 2000 characters.
     if lines := [event.message for event in report.events if event.message]:
-        _notify(f"**{world.name}**\n{chr(10).join(lines)}"[:2000])
+        notify(f"**{world.name}**\n{chr(10).join(lines)}"[:2000])
     return _commands.pop(world.name, [])
 
 
@@ -69,19 +69,24 @@ def current(name: str) -> Report | None:
     return report if report and time.monotonic() - received < ONLINE_SECONDS else None
 
 
+def queue(name: str, command: dict) -> None:
+    """Sent in reply to the mod's next report."""
+    _commands.setdefault(name, []).append(command)
+
+
 def prepare_stop(name: str) -> None:
     """Have the mod warn players and save. Best effort: a stop never depends on it."""
     if not current(name):
         return
     ready = _ready_to_stop[name] = threading.Event()
-    _commands.setdefault(name, []).append({"type": "prepare_stop", "seconds": STOP_WARNING})
+    queue(name, {"type": "prepare_stop", "seconds": STOP_WARNING})
     if not ready.wait(STOP_WARNING + 60):
         logger.warning(f"{name}: the mod didn't confirm its save; stopping anyway")
     _ready_to_stop.pop(name, None)
     _reports.pop(name, None)
 
 
-def _notify(message: str) -> None:
+def notify(message: str) -> None:
     url = os.getenv("DISCORD_WEBHOOK_URL")
     if not url:
         return

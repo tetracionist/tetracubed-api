@@ -8,12 +8,14 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import jwt
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jwt.exceptions import InvalidTokenError
 from pwdlib import PasswordHash
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+import backups
 import mod_link
 import operations
 import provision
@@ -155,6 +157,7 @@ def describe(world: World) -> dict:
         "state": state,
         "external": world.external,
         "error": operation.error if operation else None,
+        "last_backup": backups.state(world).last,
         "address": world.hostname or outputs.get("hostname") or outputs.get("public_ip"),
         "live": live.model_dump(exclude={"events"}) if live else None,
     }
@@ -182,13 +185,42 @@ def stop_world(name: str):
     return {"message": f"{name} is stopping"}
 
 
+@app.exception_handler(backups.BackupError)
+def backup_refused(request: Request, error: backups.BackupError):
+    return JSONResponse({"detail": str(error)}, status_code=409)
+
+
+@app.get("/worlds/{name}/backups", dependencies=[LoggedIn])
+def list_backups(name: str):
+    return backups.list_backups(find_world(name))
+
+
+@app.post("/worlds/{name}/backups", status_code=202, dependencies=[LoggedIn])
+def request_backup(name: str):
+    backups.request(find_world(name))
+    return {"message": f"{name} is backing up"}
+
+
+@app.get("/worlds/{name}/backups/{backup}", dependencies=[LoggedIn])
+def download_backup(name: str, backup: str):
+    return {"url": backups.download_link(find_world(name), backup)}
+
+
 # --- tetracubed-core mod ----------------------------------------------------
 
-@app.post("/mod/report")
-def mod_report(report: mod_link.Report, token: Annotated[str, Depends(oauth2_scheme)]):
+def mod_world(token: Annotated[str, Depends(oauth2_scheme)]) -> World:
     world = mod_link.authenticate(token, WORLDS)
     if not world:
         raise HTTPException(status_code=401, detail="Invalid mod token")
+    return world
+
+
+ModWorld = Annotated[World, Depends(mod_world)]
+
+
+@app.post("/mod/report")
+def mod_report(report: mod_link.Report, world: ModWorld):
+    backups.on_report(world, report)
     last = operations.latest(world.name)
     # If a stop failed, leave it for a person rather than retrying on every report.
     stopping = last and last.action == "stop"
@@ -198,6 +230,34 @@ def mod_report(report: mod_link.Report, token: Annotated[str, Depends(oauth2_sch
         except HTTPException:
             pass  # hosted elsewhere, or still starting
     return {"commands": mod_link.receive(world, report)}
+
+
+class BackupBegin(BaseModel):
+    size: int
+
+
+class BackupPart(BaseModel):
+    number: int
+
+
+class BackupFinish(BaseModel):
+    etags: list[str] = Field(max_length=10_000)
+
+
+@app.post("/mod/backup/begin")
+def backup_begin(body: BackupBegin, world: ModWorld):
+    return backups.begin(world, body.size)
+
+
+@app.post("/mod/backup/part")
+def backup_part(body: BackupPart, world: ModWorld):
+    return {"url": backups.part_link(world, body.number)}
+
+
+@app.post("/mod/backup/finish")
+def backup_finish(body: BackupFinish, world: ModWorld):
+    backups.finish(world, body.etags)
+    return {}
 
 
 @app.get("/worlds/{name}/mod-token", dependencies=[LoggedIn])

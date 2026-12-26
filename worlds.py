@@ -31,6 +31,9 @@ class World(BaseModel):
     modrinth_projects: list[str] | None = None
     mods: list[str] = []            # direct .jar URLs, e.g. the tetracubed-core release
     auto_stop_minutes: int | None = None  # stop when empty this long; needs the mod
+    backup_hours: int | None = None       # back up this often, if anyone has played
+    backup_max_gb: int = 20
+    backup_upload_mbps: int = 10          # keeps an upload from lagging players
     token_version: int = 1          # bump to revoke the mod's token
 
     @property

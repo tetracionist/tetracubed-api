@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +17,7 @@ os.environ["DISCORD_WEBHOOK_URL"] = ""
 
 from fastapi.testclient import TestClient
 
+import backups
 import main
 import mod_link
 import operations
@@ -65,6 +67,122 @@ class StopServiceTest(unittest.TestCase):
         self.assertEqual(ecs.describe_tasks.call_count, 3)
 
 
+class FakeS3:
+    """Just enough S3 for backups.py. objects maps key -> (time, size)."""
+
+    def __init__(self):
+        self.objects, self.links, self.stored_size = {}, [], None
+
+    def get_paginator(self, _):
+        return mock.Mock(paginate=lambda Bucket, Prefix: [{"Contents": [
+            {"Key": k, "LastModified": t, "Size": n}
+            for k, (t, n) in self.objects.items() if k.startswith(Prefix)
+        ]}])
+
+    def list_multipart_uploads(self, **_):
+        return {}
+
+    def create_multipart_upload(self, **_):
+        return {"UploadId": "u"}
+
+    def generate_presigned_url(self, method, Params, ExpiresIn):
+        self.links.append(Params)
+        return "https://link"
+
+    def complete_multipart_upload(self, Key, **_):
+        self.objects[Key] = (datetime.now(timezone.utc), self.stored_size)
+
+    def head_object(self, Key, **_):
+        return {"ContentLength": self.objects[Key][1]}
+
+    def delete_object(self, Key, **_):
+        del self.objects[Key]
+
+
+class BackupsTest(unittest.TestCase):
+    def setUp(self):
+        backups._states.clear()
+        mod_link._commands.clear()
+        self.s3 = FakeS3()
+        self.enterContext(mock.patch.object(backups, "_s3", return_value=(self.s3, "bucket")))
+        self.enterContext(mock.patch.object(mod_link, "notify"))
+        self.world = World(name="friend", external=True, backup_hours=24)
+
+    def existing(self, kind, days_ago, world="friend"):
+        time = datetime.now(timezone.utc) - timedelta(days=days_ago)
+        self.s3.objects[f"{world}/{kind}-{days_ago}.zip"] = (time, 1)
+
+    def back_up(self, size=100, stored=None):
+        backups.state(self.world).asked = True
+        self.s3.stored_size = size if stored is None else stored
+        backups.begin(self.world, size)
+        backups.finish(self.world, ["etag"])
+
+    def asked(self, **report):
+        """Send a report and see whether the mod is told to back up."""
+        backups.on_report(self.world, mod_link.Report(**report))
+        for thread in threading.enumerate():
+            if thread is not threading.current_thread() and thread.daemon:
+                thread.join(1)
+        backups.on_report(self.world, mod_link.Report(**report))
+        return bool(mod_link._commands.pop("friend", []))
+
+    def test_old_backups_go_by_count_and_other_worlds_are_untouched(self):
+        for day in range(1, 9):
+            self.existing("daily", day)
+        for day in (3, 100, 200, 300):  # old, but still among the newest four
+            self.existing("weekly", day)
+        self.existing("daily", 999, world="friend-two")
+        self.back_up()
+        names = list(self.s3.objects)
+        self.assertEqual(sum(n.startswith("friend/daily") for n in names), 7)
+        self.assertNotIn("friend/daily-8.zip", names)
+        self.assertEqual(sum(n.startswith("friend/weekly") for n in names), 4)
+        self.assertIn("friend-two/daily-999.zip", names)
+
+    def test_incomplete_upload_is_rejected_and_nothing_old_is_deleted(self):
+        for day in range(1, 9):
+            self.existing("daily", day)
+        self.existing("weekly", 1)
+        before = set(self.s3.objects)
+        with self.assertRaises(backups.BackupError):
+            self.back_up(size=100, stored=99)
+        self.assertEqual(set(self.s3.objects), before)
+
+    def test_uploads_must_be_requested_and_within_the_limit(self):
+        with self.assertRaises(backups.BackupError):
+            backups.begin(self.world, 100)
+        backups.state(self.world).asked = True
+        with self.assertRaises(backups.BackupError):
+            backups.begin(self.world, 21 * 10**9)
+
+    def test_links_are_locked_to_the_agreed_size(self):
+        backups.state(self.world).asked = True
+        backups.begin(self.world, backups.PART_SIZE + 5)
+        backups.part_link(self.world, 2)
+        self.assertEqual(self.s3.links[-1]["ContentLength"], 5)
+        for number in (0, 3):
+            with self.assertRaises(backups.BackupError):
+                backups.part_link(self.world, number)
+
+    def test_backs_up_when_due_but_only_if_someone_has_played(self):
+        self.assertTrue(self.asked())        # never backed up
+        self.assertFalse(self.asked())       # asked already; wait before retrying
+        self.back_up()
+        s = backups.state(self.world)
+        s.next_try = datetime.now(timezone.utc)
+        self.assertFalse(self.asked(players=["Sam"]))  # too soon
+        s.last -= timedelta(days=2)
+        s.played = False
+        self.assertFalse(self.asked())       # nothing has changed
+        self.assertTrue(self.asked(players=["Sam"]))
+
+    def test_failed_upload_is_retried(self):
+        backups.state(self.world).asked = True
+        backups.begin(self.world, 100)       # and never finished
+        self.assertTrue(self.asked())
+
+
 class ApiTest(unittest.TestCase):
     def setUp(self):
         for state in (operations._latest, mod_link._reports, mod_link._commands):
@@ -84,7 +202,8 @@ class ApiTest(unittest.TestCase):
         for method, path in (
             ("get", "/worlds"), ("get", "/worlds/creative"), ("post", "/worlds/creative/start"),
             ("post", "/worlds/creative/stop"), ("get", "/worlds/creative/mod-token"),
-            ("post", "/tetracubed/start"), ("post", "/tetracubed/stop"), ("get", "/tetracubed/resources"),
+            ("get", "/worlds/creative/backups"), ("post", "/worlds/creative/backups"),
+            ("get", "/worlds/creative/backups/x"), ("post", "/tetracubed/start"), ("post", "/tetracubed/stop"), ("get", "/tetracubed/resources"),
         ):
             # A mod token must not work as a login either.
             for headers in ({}, {"Authorization": f"Bearer {mod_link.mod_token(self.worlds['friend'])}"}):
@@ -96,7 +215,7 @@ class ApiTest(unittest.TestCase):
         def provision(action, name):
             release.wait(5)
             return {"public_ip": "1.2.3.4"}
-        with mock.patch.object(operations, "_provision", side_effect=provision) as run:
+        with mock.patch.object(operations, "provision", side_effect=provision) as run:
             bot = {}
             waiting = threading.Thread(target=lambda: bot.update(
                 self.http.post("/tetracubed/start", headers=self.user).json()))
@@ -120,7 +239,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual((world["state"], world["live"]["players"]), ("running", ["Sam"]))
 
     def test_events_are_posted_in_order_as_one_message(self):
-        with mock.patch.object(mod_link, "_notify") as notify:
+        with mock.patch.object(mod_link, "notify") as notify:
             self.report(events=[{"type": "x", "message": m} for m in ("joined", "left")])
         notify.assert_called_once_with("**creative**\njoined\nleft")
 
@@ -132,7 +251,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.report(token=good).status_code, 401)
 
     def test_auto_stop_is_off_by_default_and_needs_the_full_idle_time(self):
-        with mock.patch.object(operations, "_provision", return_value={}):
+        with mock.patch.object(operations, "provision", return_value={}):
             self.report(idle_seconds=99999)
             self.assertIsNone(operations.latest("creative"))
             self.worlds["creative"].auto_stop_minutes = 20
@@ -148,7 +267,7 @@ class ApiTest(unittest.TestCase):
 
     def test_stop_waits_for_the_mod_to_save(self):
         self.report()
-        with mock.patch.object(operations, "_provision", return_value={}) as run:
+        with mock.patch.object(operations, "provision", return_value={}) as run:
             self.http.post("/worlds/creative/stop", headers=self.user)
             time.sleep(0.1)
             self.assertEqual(self.report().json()["commands"], [{"type": "prepare_stop", "seconds": 30}])
