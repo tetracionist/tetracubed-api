@@ -176,9 +176,22 @@ def outputs(stack: auto.Stack | None) -> dict:
     return {k: v.value for k, v in stack.outputs().items()} if stack else {}
 
 
+def world_state(stack: auto.Stack | None) -> str:
+    parts = {urn.rsplit("::", 1)[-1] for urn in resource_urns(stack)}
+    if "ecs-service-manager" in parts:
+        return "running"
+    # The world is loaded onto EFS, but nothing is running.
+    return "paused" if "s3-to-efs-auto" in parts else "stopped"
+
+
 def world_outputs(world: World) -> dict:
     """What the API reports. Empty when the world isn't provisioned."""
-    found = outputs(existing_stack(world.stack_name))
+    stack = existing_stack(world.stack_name)
+    found = outputs(stack)
+    # Pausing leaves the old outputs behind, including an address AWS has taken back.
+    if found and world_state(stack) == "paused":
+        found.pop("public_ip", None)
+        found["paused"] = True
     if not found and world.name == DEFAULT_WORLD:
         found = outputs(existing_stack(LEGACY_STACK))
     return found
@@ -223,6 +236,24 @@ def start(world: World) -> dict:
     }
 
 
+def pause(world: World) -> dict:
+    """Stop the server and save to S3, but keep EFS so the next start is quick.
+
+    Deleting these three does exactly that (see world_program). A paused world has
+    no save step left, so stopping it later only deletes the storage; starting it
+    puts the save step back before the server runs."""
+    if world.name == DEFAULT_WORLD and resource_urns(existing_stack(LEGACY_STACK)):
+        raise RuntimeError(f"Running on the old '{LEGACY_STACK}' stack, which can't pause. Stop it instead.")
+    targets = [
+        urn for urn in resource_urns(existing_stack(world.stack_name))
+        if urn.endswith(("::ddns-update", "::ecs-service-manager", "::efs-to-s3-auto"))
+    ]
+    if not targets:
+        return {"message": f"{world.name} isn't running"}
+    open_stack(world.stack_name, lambda: None).destroy(on_output=print, target=targets)
+    return {"message": f"{world.name} paused successfully"}
+
+
 def stop(world: World) -> dict:
     names = [world.stack_name] + ([LEGACY_STACK] if world.name == DEFAULT_WORLD else [])
     for name in names:
@@ -233,7 +264,7 @@ def stop(world: World) -> dict:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["start", "stop", "base", "backups"])
+    parser.add_argument("action", choices=["start", "pause", "stop", "base", "backups"])
     parser.add_argument("world", nargs="?", default=DEFAULT_WORLD)
     parser.add_argument("--result", type=Path)
     args = parser.parse_args()
@@ -251,7 +282,7 @@ def main():
             world = load_worlds()[args.world]
             if world.external:
                 raise RuntimeError(f"{world.name} isn't hosted on ECS")
-            result = {"start": start, "stop": stop}[args.action](world)
+            result = {"start": start, "pause": pause, "stop": stop}[args.action](world)
     except Exception as e:
         logger.exception(f"{args.action} {args.world} failed")
         # Pulumi puts the real error last, and Discord caps message length.

@@ -1,5 +1,7 @@
 import json
 import os
+import threading
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
@@ -19,6 +21,7 @@ import backups
 import mod_link
 import operations
 import provision
+import watcher
 from worlds import DEFAULT_WORLD, World, load_worlds
 
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
@@ -145,11 +148,13 @@ def describe(world: World) -> dict:
     outputs = {} if world.external else provision.world_outputs(world)
 
     if operation and not operation.done.is_set():
-        state = "starting" if operation.action == "start" else "stopping"
+        state = {"start": "starting", "pause": "pausing", "stop": "stopping"}[operation.action]
     elif operation and operation.error:
         state = "failed"
     elif live or outputs.get("public_ip"):
         state = "running"
+    elif outputs.get("paused"):
+        state = "paused"
     else:
         state = "stopped"
     return {
@@ -177,6 +182,12 @@ def get_world(name: str):
 def start_world(name: str):
     submit(find_world(name), "start")
     return {"message": f"{name} is starting"}
+
+
+@app.post("/worlds/{name}/pause", status_code=202, dependencies=[LoggedIn])
+def pause_world(name: str):
+    submit(find_world(name), "pause")
+    return {"message": f"{name} is pausing"}
 
 
 @app.post("/worlds/{name}/stop", status_code=202, dependencies=[LoggedIn])
@@ -279,6 +290,11 @@ def run_default(action: str) -> dict:
 @app.post("/tetracubed/start", dependencies=[LoggedIn])
 def tetracubed_start():
     return run_default("start")
+
+
+@app.post("/tetracubed/pause", dependencies=[LoggedIn])
+def tetracubed_pause():
+    return run_default("pause")
 
 
 @app.post("/tetracubed/stop", dependencies=[LoggedIn])

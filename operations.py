@@ -49,7 +49,7 @@ def submit(world: World, action: str) -> Operation:
 
 def _run(world: World, operation: Operation) -> None:
     try:
-        if operation.action == "stop":
+        if operation.action in ("pause", "stop"):
             mod_link.prepare_stop(world.name)
         operation.result = provision(operation.action, world.name)
     except Exception as e:
