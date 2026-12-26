@@ -1,18 +1,53 @@
 """Pulumi Dynamic Provider for ECS service lifecycle management"""
 import pulumi
-from pulumi.dynamic import ResourceProvider, CreateResult, Resource
+from pulumi.dynamic import ResourceProvider, CreateResult, DiffResult, UpdateResult, Resource
 import boto3
+import time
 from loguru import logger
-from typing import Any, Optional
+from typing import Optional
+
+
+def stop_service(cluster_name: str, service_name: str, timeout: int = 600, poll: int = 5) -> None:
+    """
+    Scale the service to 0 and wait until every task has fully STOPPED.
+
+    The built-in `services_stable` waiter isn't enough: it only counts RUNNING
+    tasks, so it returns while Minecraft is still shutting down and saving.
+    Safe to call when the service is already stopped or gone.
+    """
+    ecs = boto3.client("ecs")
+    try:
+        ecs.update_service(cluster=cluster_name, service=service_name, desiredCount=0)
+    except (
+        ecs.exceptions.ServiceNotActiveException,
+        ecs.exceptions.ServiceNotFoundException,
+        ecs.exceptions.ClusterNotFoundException,
+    ) as e:
+        logger.info(f"Service already gone ({type(e).__name__}); nothing to stop")
+        return
+
+    deadline = time.monotonic() + timeout
+    while True:
+        # A task that is shutting down is listed under desiredStatus=STOPPED.
+        arns = [
+            arn
+            for desired in ("RUNNING", "STOPPED")
+            for arn in ecs.list_tasks(
+                cluster=cluster_name, serviceName=service_name, desiredStatus=desired
+            )["taskArns"]
+        ]
+        tasks = ecs.describe_tasks(cluster=cluster_name, tasks=arns[:100])["tasks"] if arns else []
+        active = [t["lastStatus"] for t in tasks if t["lastStatus"] != "STOPPED"]
+        if not active:
+            logger.info(f"✓ {service_name} fully stopped")
+            return
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{service_name} still has tasks in state {active}")
+        time.sleep(poll)
 
 
 class EcsServiceManagerProvider(ResourceProvider):
-    """
-    Dynamic provider that manages ECS service desired count during Pulumi operations.
-
-    - create(): Sets desired count to 1, waits for stability, returns public IP
-    - delete(): Sets desired count to 0, waits for tasks to stop
-    """
+    """Scales the ECS service up on create and down on delete."""
 
     def _get_public_ip(self, cluster_name: str, service_name: str) -> str:
         """Get the public IP of the running ECS task"""
@@ -78,140 +113,56 @@ class EcsServiceManagerProvider(ResourceProvider):
             logger.exception(f"Failed to get public IP: {e}")
             raise
 
+    def _start(self, props: dict) -> dict:
+        """Scale to 1, wait until stable and return the resource outputs."""
+        cluster_name, service_name = props["cluster_name"], props["service_name"]
+        ecs_client = boto3.client("ecs")
+        logger.info(f"Starting {service_name} (max 10 minutes)...")
+        ecs_client.update_service(cluster=cluster_name, service=service_name, desiredCount=1)
+        ecs_client.get_waiter("services_stable").wait(
+            cluster=cluster_name,
+            services=[service_name],
+            WaiterConfig={"Delay": 10, "MaxAttempts": 60},
+        )
+        return {
+            "cluster_name": cluster_name,
+            "service_name": service_name,
+            "public_ip": self._get_public_ip(cluster_name, service_name),
+            "desired_count": 1,
+            "status": "RUNNING",
+        }
+
     def create(self, props: dict) -> CreateResult:
-        """
-        Starts ECS service during 'pulumi up'.
-        Sets desired count to 1 and waits for service to be stable.
-        """
-        cluster_name = props["cluster_name"]
-        service_name = props["service_name"]
-
         try:
-            ecs_client = boto3.client('ecs')
+            outs = self._start(props)
+        except Exception:
+            # Pulumi won't record a failed create, so nothing would stop this
+            # server later. Stop it now rather than leave it running untracked.
+            logger.exception("Start failed; scaling back to 0")
+            stop_service(props["cluster_name"], props["service_name"])
+            raise
+        return CreateResult(id_=f"{props['cluster_name']}/{props['service_name']}", outs=outs)
 
-            logger.info(f"[CREATE] Starting ECS service: {service_name} in cluster: {cluster_name}")
+    def diff(self, id_: str, olds: dict, news: dict) -> DiffResult:
+        """ECS gives a restarted task a new IP, so compare against the live one."""
+        replaces = [k for k in ("cluster_name", "service_name") if olds.get(k) != news.get(k)]
+        try:
+            current = self._get_public_ip(olds["cluster_name"], olds["service_name"])
+        except Exception:
+            current = None  # not running: update() starts it again
+        return DiffResult(
+            changes=bool(replaces) or current != olds.get("public_ip"), replaces=replaces
+        )
 
-            # Set desired count to 1
-            ecs_client.update_service(
-                cluster=cluster_name,
-                service=service_name,
-                desiredCount=1,
-            )
-
-            logger.info(f"[CREATE] Waiting for service to become stable (max 10 minutes)...")
-
-            # Wait for service to be stable
-            waiter = ecs_client.get_waiter("services_stable")
-            waiter.wait(
-                cluster=cluster_name,
-                services=[service_name],
-                WaiterConfig={
-                    "Delay": 10,      # seconds between checks
-                    "MaxAttempts": 60  # ~10 minutes total
-                }
-            )
-
-            logger.info(f"[CREATE] ✓ Service is stable")
-
-            # Get public IP
-            public_ip = self._get_public_ip(cluster_name, service_name)
-
-            logger.info(f"[CREATE] ✓ ECS service started with public IP: {public_ip}")
-
-            return CreateResult(
-                id_=f"{cluster_name}/{service_name}",
-                outs={
-                    "cluster_name": cluster_name,
-                    "service_name": service_name,
-                    "public_ip": public_ip,
-                    "desired_count": 1,
-                    "status": "RUNNING"
-                }
-            )
-
-        except Exception as e:
-            logger.exception(f"[CREATE] Failed to start ECS service: {e}")
-            raise Exception(f"ECS service start failed: {str(e)}")
+    def update(self, id_: str, olds: dict, news: dict) -> UpdateResult:
+        return UpdateResult(outs=self._start(news))
 
     def delete(self, id_: str, props: dict) -> None:
-        """
-        Stops ECS service during 'pulumi destroy'.
-        Sets desired count to 0 and waits for tasks to stop.
-
-        Idempotent: if the cluster or service is already gone, or the service
-        is no longer ACTIVE, the desired state ("service stopped") is already
-        true and we return successfully so `pulumi destroy` can proceed.
-        """
-        cluster_name = props["cluster_name"]
-        service_name = props["service_name"]
-
-        ecs_client = boto3.client('ecs')
-
-        try:
-            logger.info(f"[DELETE] Stopping ECS service: {service_name} in cluster: {cluster_name}")
-
-            # Set desired count to 0
-            ecs_client.update_service(
-                cluster=cluster_name,
-                service=service_name,
-                desiredCount=0,
-            )
-
-            logger.info(f"[DELETE] Waiting for tasks to stop (max 10 minutes)...")
-
-            # Wait for service to be stable (all tasks stopped)
-            waiter = ecs_client.get_waiter("services_stable")
-            waiter.wait(
-                cluster=cluster_name,
-                services=[service_name],
-                WaiterConfig={
-                    "Delay": 10,
-                    "MaxAttempts": 60
-                }
-            )
-
-            logger.info(f"[DELETE] ✓ ECS service stopped successfully")
-
-        except (
-            ecs_client.exceptions.ServiceNotActiveException,
-            ecs_client.exceptions.ServiceNotFoundException,
-            ecs_client.exceptions.ClusterNotFoundException,
-        ) as e:
-            logger.info(
-                f"[DELETE] Service/cluster already gone or inactive "
-                f"({type(e).__name__}); treating as already stopped."
-            )
-            return
-
-        except Exception as e:
-            logger.exception(f"[DELETE] Failed to stop ECS service: {e}")
-            raise Exception(f"ECS service stop failed: {str(e)}")
+        stop_service(props["cluster_name"], props["service_name"])
 
 
 class EcsServiceManager(Resource):
-    """
-    Pulumi custom resource for ECS service lifecycle management.
-
-    Usage:
-        ecs_manager = EcsServiceManager(
-            "ecs-service-manager",
-            cluster_name=ecs.cluster.name,
-            service_name=ecs.service.name,
-            opts=pulumi.ResourceOptions(
-                depends_on=[s3_to_efs_execution]  # Start after data loaded
-            )
-        )
-
-    During 'pulumi up':
-        - Sets ECS service desired count to 1
-        - Waits for service to be stable
-        - Returns public IP address
-
-    During 'pulumi destroy':
-        - Sets ECS service desired count to 0
-        - Waits for tasks to stop
-        - Then proceeds with resource deletion
-    """
+    """Runs the service while this resource exists: up starts it, destroy stops it."""
 
     public_ip: pulumi.Output[str]
     status: pulumi.Output[str]

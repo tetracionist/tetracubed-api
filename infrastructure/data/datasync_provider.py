@@ -4,7 +4,9 @@ from pulumi.dynamic import ResourceProvider, CreateResult, Resource
 import boto3
 from botocore.waiter import WaiterModel, create_waiter_with_client
 from loguru import logger
-from typing import Any, Optional
+from typing import Optional
+
+from infrastructure.ecs.ecs_service_provider import stop_service
 
 
 def create_waiter_config():
@@ -94,6 +96,8 @@ class DataSyncExecutionProvider(ResourceProvider):
         task_name = props.get("task_name", "datasync-task")
         run_on_create = props.get("run_on_create", True)
         run_on_delete = props.get("run_on_delete", False)
+        # Stored for delete
+        service = {k: props.get(k) for k in ("cluster_name", "service_name")}
 
         if not run_on_create:
             logger.info(f"Skipping execution on create for: {task_name}")
@@ -103,7 +107,8 @@ class DataSyncExecutionProvider(ResourceProvider):
                     "task_arn": task_arn,
                     "task_name": task_name,
                     "run_on_delete": run_on_delete,  # Store for delete
-                    "status": "SKIPPED"
+                    "status": "SKIPPED",
+                    **service,
                 }
             )
 
@@ -116,7 +121,8 @@ class DataSyncExecutionProvider(ResourceProvider):
                 "task_arn": task_arn,
                 "task_name": task_name,
                 "run_on_delete": run_on_delete,  # Store for delete
-                "status": "SUCCESS"
+                "status": "SUCCESS",
+                **service,
             }
         )
 
@@ -136,8 +142,13 @@ class DataSyncExecutionProvider(ResourceProvider):
             return
 
         if not task_arn:
-            logger.warning(f"No task ARN found in props during delete, skipping execution")
-            return
+            # Carrying on would destroy the EFS copy without having saved it.
+            raise Exception(f"No task ARN recorded for {task_name}; refusing to skip the save")
+
+        # Never save a world that is still being written to. Normally the server
+        # is already stopped here, but an interrupted start can leave one running.
+        if props.get("service_name"):
+            stop_service(props["cluster_name"], props["service_name"])
 
         self._execute_task(task_arn, task_name, "DELETE")
 
@@ -151,26 +162,7 @@ class DataSyncExecution(Resource):
         task_name: Friendly name for logging
         run_on_create: Execute task during 'pulumi up' (default: True)
         run_on_delete: Execute task during 'pulumi destroy' (default: False)
-
-    Example - S3 to EFS (load data on create):
-        s3_to_efs_execution = DataSyncExecution(
-            "s3-to-efs",
-            task_arn=datasync.s3_to_efs_task.arn,
-            task_name="Load world from S3 to EFS",
-            run_on_create=True,   # Run during pulumi up
-            run_on_delete=False,  # Don't run during pulumi destroy
-            opts=pulumi.ResourceOptions(depends_on=[datasync.s3_to_efs_task])
-        )
-
-    Example - EFS to S3 (save data on destroy):
-        efs_to_s3_execution = DataSyncExecution(
-            "efs-to-s3",
-            task_arn=datasync.efs_to_s3_task.arn,
-            task_name="Save world from EFS to S3",
-            run_on_create=False,  # Don't run during pulumi up
-            run_on_delete=True,   # Run during pulumi destroy
-            opts=pulumi.ResourceOptions(depends_on=[datasync.efs_to_s3_task])
-        )
+        cluster_name, service_name: Service to stop before a run_on_delete save
     """
 
     task_execution_arn: pulumi.Output[str]
@@ -183,6 +175,8 @@ class DataSyncExecution(Resource):
         task_name: Optional[str] = None,
         run_on_create: bool = True,
         run_on_delete: bool = False,
+        cluster_name: Optional[pulumi.Input[str]] = None,
+        service_name: Optional[pulumi.Input[str]] = None,
         opts: Optional[pulumi.ResourceOptions] = None
     ):
         super().__init__(
@@ -193,6 +187,8 @@ class DataSyncExecution(Resource):
                 "task_name": task_name or name,
                 "run_on_create": run_on_create,
                 "run_on_delete": run_on_delete,
+                "cluster_name": cluster_name,
+                "service_name": service_name,
                 "task_execution_arn": None,  # Will be populated by provider
                 "status": None,
             },

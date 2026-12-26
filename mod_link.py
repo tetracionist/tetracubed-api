@@ -1,0 +1,98 @@
+"""The link to the tetracubed-core mod.
+
+The mod POSTs a report every few seconds and gets back any waiting commands, so
+game servers never need an open port or a fixed address.
+"""
+import hashlib
+import hmac
+import os
+import threading
+import time
+
+import requests
+from loguru import logger
+from pydantic import BaseModel, Field
+
+from worlds import World
+
+ONLINE_SECONDS = 45     # no report for this long means offline
+STOP_WARNING = 30       # countdown shown to players
+
+
+class Event(BaseModel):
+    type: str = Field(max_length=32)
+    message: str = Field(default="", max_length=1500)
+
+
+class Report(BaseModel):
+    players: list[str] = Field(default=[], max_length=200)
+    max_players: int = 0
+    idle_seconds: int = 0
+    tick_ms: float = 0
+    memory_used_mb: int = 0
+    memory_max_mb: int = 0
+    events: list[Event] = Field(default=[], max_length=200)
+
+
+_reports: dict[str, tuple[float, Report]] = {}
+_commands: dict[str, list[dict]] = {}
+_ready_to_stop: dict[str, threading.Event] = {}
+
+
+def mod_token(world: World) -> str:
+    """Derived rather than stored. Bump token_version in worlds.json to revoke."""
+    message = f"mod:{world.name}:{world.token_version}".encode()
+    signature = hmac.new(os.environ["JWT_SECRET_KEY"].encode(), message, hashlib.sha256)
+    return f"{world.name}.{signature.hexdigest()}"
+
+
+def authenticate(token: str, worlds: dict[str, World]) -> World | None:
+    world = worlds.get(token.partition(".")[0])
+    if world and hmac.compare_digest(token.encode(), mod_token(world).encode()):
+        return world
+    return None
+
+
+def receive(world: World, report: Report) -> list[dict]:
+    _reports[world.name] = (time.monotonic(), report)
+    for event in report.events:
+        if event.type == "ready_to_stop":
+            if waiting := _ready_to_stop.get(world.name):
+                waiting.set()
+        elif event.message:
+            _notify(f"**[{world.name}]** {event.message}")
+    return _commands.pop(world.name, [])
+
+
+def current(name: str) -> Report | None:
+    received, report = _reports.get(name, (0, None))
+    return report if report and time.monotonic() - received < ONLINE_SECONDS else None
+
+
+def prepare_stop(name: str) -> None:
+    """Have the mod warn players and save. Best effort: a stop never depends on it."""
+    if not current(name):
+        return
+    ready = _ready_to_stop[name] = threading.Event()
+    _commands.setdefault(name, []).append({"type": "prepare_stop", "seconds": STOP_WARNING})
+    if not ready.wait(STOP_WARNING + 60):
+        logger.warning(f"{name}: the mod didn't confirm its save; stopping anyway")
+    _ready_to_stop.pop(name, None)
+    _reports.pop(name, None)
+
+
+def _notify(message: str) -> None:
+    url = os.getenv("DISCORD_WEBHOOK_URL")
+    if not url:
+        return
+
+    def send():
+        try:
+            requests.post(
+                url, json={"content": message, "allowed_mentions": {"parse": []}}, timeout=10
+            ).raise_for_status()
+        except requests.RequestException as e:
+            # Not the exception text: it contains the webhook URL, which is a secret.
+            logger.warning(f"Discord notification failed: {type(e).__name__}")
+
+    threading.Thread(target=send, daemon=True).start()

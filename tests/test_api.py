@@ -1,0 +1,157 @@
+"""Run with: uv run python -m unittest discover tests"""
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+os.environ["JWT_SECRET_KEY"] = "test-secret-that-is-long-enough-for-hs256"
+os.environ["USERS_DB"] = '{"alex": {"username": "alex", "hashed_password": "x"}}'
+os.environ["DISCORD_WEBHOOK_URL"] = ""
+
+from fastapi.testclient import TestClient
+
+import main
+import mod_link
+import operations
+from infrastructure.ecs import ecs_service_provider
+from worlds import World, load_worlds
+
+
+def worlds_from(data: dict) -> dict[str, World]:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "worlds.json"
+        path.write_text(json.dumps(data))
+        return load_worlds(path)
+
+
+class WorldsTest(unittest.TestCase):
+    def test_repo_file_is_valid_and_default_keeps_its_current_folder(self):
+        self.assertEqual(load_worlds()["tetracubed"].s3_prefix, "/")
+
+    def test_each_world_gets_its_own_folder(self):
+        self.assertEqual(worlds_from({"a": {}})["a"].s3_prefix, "/worlds/a/")
+
+    def test_rejects_shared_folder_shared_hostname_typo_and_bad_name(self):
+        for bad in (
+            {"a": {"s3_prefix": "x"}, "b": {"s3_prefix": "/x/"}},
+            {"a": {"hostname": "h"}, "b": {"hostname": "h"}},
+            {"a": {"memroy": 1}},
+            {"../a": {}},
+        ):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                worlds_from(bad)
+
+
+class StopServiceTest(unittest.TestCase):
+    def test_waits_for_tasks_that_are_still_stopping(self):
+        ecs = mock.Mock()
+        ecs.exceptions.ServiceNotActiveException = KeyError
+        ecs.exceptions.ServiceNotFoundException = KeyError
+        ecs.exceptions.ClusterNotFoundException = KeyError
+        ecs.list_tasks.side_effect = lambda desiredStatus, **_: {
+            "taskArns": ["t"] if desiredStatus == "STOPPED" else []
+        }
+        ecs.describe_tasks.side_effect = [
+            {"tasks": [{"lastStatus": s}]} for s in ("DEACTIVATING", "STOPPING", "STOPPED")
+        ]
+        with mock.patch.object(ecs_service_provider.boto3, "client", return_value=ecs):
+            ecs_service_provider.stop_service("c", "s", poll=0)
+        self.assertEqual(ecs.describe_tasks.call_count, 3)
+
+
+class ApiTest(unittest.TestCase):
+    def setUp(self):
+        for state in (operations._latest, mod_link._reports, mod_link._commands):
+            state.clear()
+        worlds = worlds_from({"tetracubed": {}, "creative": {}, "friend": {"external": True}})
+        self.enterContext(mock.patch.object(main, "WORLDS", worlds))
+        self.enterContext(mock.patch.object(main.provision, "world_outputs", return_value={}))
+        self.worlds = worlds
+        self.http = TestClient(main.app)
+        self.user = {"Authorization": f"Bearer {main.create_access_token({'sub': 'alex'})}"}
+
+    def report(self, world="creative", token=None, **body):
+        token = token or mod_link.mod_token(self.worlds[world])
+        return self.http.post("/mod/report", json=body, headers={"Authorization": f"Bearer {token}"})
+
+    def test_every_world_route_needs_a_login(self):
+        for method, path in (
+            ("get", "/worlds"), ("get", "/worlds/creative"), ("post", "/worlds/creative/start"),
+            ("post", "/worlds/creative/stop"), ("get", "/worlds/creative/mod-token"),
+            ("post", "/tetracubed/start"), ("post", "/tetracubed/stop"), ("get", "/tetracubed/resources"),
+        ):
+            # A mod token must not work as a login either.
+            for headers in ({}, {"Authorization": f"Bearer {mod_link.mod_token(self.worlds['friend'])}"}):
+                with self.subTest(path):
+                    self.assertEqual(getattr(self.http, method)(path, headers=headers).status_code, 401)
+
+    def test_api_responds_during_a_start_and_blocks_conflicts(self):
+        release = threading.Event()
+        def provision(action, name):
+            release.wait(5)
+            return {"public_ip": "1.2.3.4"}
+        with mock.patch.object(operations, "_provision", side_effect=provision) as run:
+            bot = {}
+            waiting = threading.Thread(target=lambda: bot.update(
+                self.http.post("/tetracubed/start", headers=self.user).json()))
+            waiting.start()
+            time.sleep(0.2)
+            state = self.http.get("/worlds/tetracubed", headers=self.user).json()["state"]
+            self.assertEqual(state, "starting")
+            post = lambda path: self.http.post(path, headers=self.user).status_code
+            self.assertEqual(post("/worlds/tetracubed/stop"), 409)
+            self.assertEqual(post("/worlds/tetracubed/start"), 202)  # joins, doesn't repeat
+            self.assertEqual(post("/worlds/creative/start"), 202)    # other worlds are independent
+            self.assertEqual(post("/worlds/friend/start"), 400)
+            release.set()
+            waiting.join(5)
+        self.assertEqual(bot, {"public_ip": "1.2.3.4"})
+        self.assertEqual(run.call_count, 2)
+
+    def test_mod_report_makes_a_world_live(self):
+        self.assertEqual(self.report("friend", players=["Sam"], max_players=5).json(), {"commands": []})
+        world = self.http.get("/worlds/friend", headers=self.user).json()
+        self.assertEqual((world["state"], world["live"]["players"]), ("running", ["Sam"]))
+
+    def test_mod_tokens_are_per_world_and_revocable(self):
+        good = mod_link.mod_token(self.worlds["creative"])
+        self.assertEqual(self.report(token=good.replace("creative", "friend")).status_code, 401)
+        self.assertEqual(self.report(token="nonsense").status_code, 401)
+        self.worlds["creative"].token_version = 2
+        self.assertEqual(self.report(token=good).status_code, 401)
+
+    def test_auto_stop_is_off_by_default_and_needs_the_full_idle_time(self):
+        with mock.patch.object(operations, "_provision", return_value={}):
+            self.report(idle_seconds=99999)
+            self.assertIsNone(operations.latest("creative"))
+            self.worlds["creative"].auto_stop_minutes = 20
+            self.report(idle_seconds=1199)
+            self.assertIsNone(operations.latest("creative"))
+            self.report(idle_seconds=1200)
+            self.assertEqual(operations.latest("creative").action, "stop")
+            failed = operations.latest("creative")
+            self.report(events=[{"type": "ready_to_stop"}], idle_seconds=1210)
+            self.assertTrue(failed.done.wait(2))
+            self.report(idle_seconds=1220)
+            self.assertIs(operations.latest("creative"), failed)
+
+    def test_stop_waits_for_the_mod_to_save(self):
+        self.report()
+        with mock.patch.object(operations, "_provision", return_value={}) as run:
+            self.http.post("/worlds/creative/stop", headers=self.user)
+            time.sleep(0.1)
+            self.assertEqual(self.report().json()["commands"], [{"type": "prepare_stop", "seconds": 30}])
+            run.assert_not_called()
+            self.report(events=[{"type": "ready_to_stop"}])
+            self.assertTrue(operations.latest("creative").done.wait(2))
+            run.assert_called_once_with("stop", "creative")
+
+
+if __name__ == "__main__":
+    unittest.main()

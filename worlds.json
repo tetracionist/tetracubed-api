@@ -1,0 +1,12 @@
+{
+  "tetracubed": {
+    "s3_prefix": "/"
+  },
+  "sandbox": {
+    "cpu": 2048,
+    "memory": 4096,
+    "motd": "Sandbox - safe to break",
+    "modrinth_projects": ["fabric-api"],
+    "startup_commands": []
+  }
+}

@@ -1,24 +1,23 @@
-from fastapi import FastAPI, Depends, HTTPException, status
-from loguru import logger
-from pathlib import Path
-from typing import Annotated
-from datetime import datetime, timedelta, timezone
-import jwt
-from jwt.exceptions import InvalidTokenError
-
-from fastapi.security import OAuth2PasswordRequestForm, OAuth2PasswordBearer
-from pydantic import BaseModel
 import json
-import requests
-
-from pwdlib import PasswordHash
-from pulumi import automation as auto
-import time
-
 import os
+from datetime import datetime, timedelta, timezone
+from typing import Annotated
 
 from dotenv import load_dotenv
+
 load_dotenv()
+
+import jwt
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from jwt.exceptions import InvalidTokenError
+from pwdlib import PasswordHash
+from pydantic import BaseModel
+
+import mod_link
+import operations
+import provision
+from worlds import DEFAULT_WORLD, World, load_worlds
 
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
@@ -42,86 +41,11 @@ class User(BaseModel):
 class UserInDB(User):
     hashed_password: str
 
-def create_pulumi_program():
-    import pulumi
-    import os
-    from config.config import config
-    from infrastructure.networking.vpc import VpcComponent
-    from infrastructure.networking.security_groups import SecurityGroupsComponent
-    from infrastructure.storage.efs import EfsComponent
-    from infrastructure.ecs.ecs import EcsComponent
-    from infrastructure.data.datasync import DataSyncComponent
-    from infrastructure.data.datasync_provider import DataSyncExecution
-    from infrastructure.ecs.ecs_service_provider import EcsServiceManager
-    from infrastructure.dns.ddns_provider import DynamicDnsUpdate
-
-    # Create infrastructure components
-    vpc = VpcComponent("main", config)
-    security_groups = SecurityGroupsComponent("main", config, vpc)
-    efs = EfsComponent("main", config, vpc, security_groups)
-    ecs = EcsComponent("main", config, vpc, security_groups, efs)
-    datasync = DataSyncComponent("main", config, vpc, security_groups, efs)
-
-    # STEP 1: S3 -> EFS - Load world data after infrastructure is created
-    s3_to_efs_execution = DataSyncExecution(
-        "s3-to-efs-auto",
-        task_arn=datasync.s3_to_efs_task.arn,
-        task_name="S3 to EFS (load world data)",
-        run_on_create=True,   # Execute during 'pulumi up'
-        run_on_delete=False,  # Skip during 'pulumi destroy'
-        opts=pulumi.ResourceOptions(depends_on=[datasync.s3_to_efs_task])
-    )
-
-    # STEP 2: Start ECS service AFTER data is loaded
-    ecs_service_manager = EcsServiceManager(
-        "ecs-service-manager",
-        cluster_name=ecs.cluster.name,
-        service_name=ecs.service.name,
-        opts=pulumi.ResourceOptions(
-            depends_on=[s3_to_efs_execution]  # Wait for data to be loaded
-        )
-    )
-
-    # STEP 3: Update Dynamic DNS AFTER service starts
-    ddns_update = DynamicDnsUpdate(
-        "ddns-update",
-        hostname=config.noip_hostname,
-        ip_address=ecs_service_manager.public_ip,
-        username=config.noip_username,
-        password=config.noip_password,
-        opts=pulumi.ResourceOptions(
-            depends_on=[ecs_service_manager]  # Wait for service to get public IP
-        )
-    )
-
-    # STEP 4 (during destroy): EFS -> S3 - Save world data BEFORE destroying infrastructure
-    # This runs during 'pulumi destroy' AFTER the service is stopped (delete order is reverse)
-    efs_to_s3_execution = DataSyncExecution(
-        "efs-to-s3-auto",
-        task_arn=datasync.efs_to_s3_task.arn,
-        task_name="EFS to S3 (save world data)",
-        run_on_create=False,  # Skip during 'pulumi up'
-        run_on_delete=True,   # Execute during 'pulumi destroy'
-        opts=pulumi.ResourceOptions(depends_on=[datasync.efs_to_s3_task])
-    )
-
-    # Export outputs
-    pulumi.export("efs_to_s3_task_arn", datasync.efs_to_s3_task.arn)
-    pulumi.export("s3_to_efs_task_arn", datasync.s3_to_efs_task.arn)
-    pulumi.export("ecs_cluster_name", ecs.cluster.name)
-    pulumi.export("ecs_service_name", ecs.service.name)
-    pulumi.export("public_ip", ecs_service_manager.public_ip)
-    pulumi.export("hostname", ddns_update.hostname)
-
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 
 app = FastAPI()
 
-
-project_name = "tetracubed-api"
-stack_name = os.getenv("PULUMI_STACK_NAME", "dev")
-work_dir = os.path.dirname(os.path.abspath(__file__))
 
 def get_user(username: str):
     db = json.loads(os.getenv("USERS_DB"))
@@ -132,8 +56,6 @@ def get_user(username: str):
 def authenticate_user(username, password):
     users_db = json.loads(os.getenv("USERS_DB"))
 
-
-
     if username not in users_db.keys():
         return False
 
@@ -141,11 +63,8 @@ def authenticate_user(username, password):
 
     if password_hash.verify(password, users_db[username]["hashed_password"]) is False:
         return False
-    
-    
-    return UserInDB(**users_db[username])
-    
 
+    return UserInDB(**users_db[username])
 
 
 def create_access_token(data: dict, expires_delta: timedelta | None = None):
@@ -196,165 +115,118 @@ async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]):
     return user
 
 
-async def get_current_active_user(
-    current_user: Annotated[User, Depends(get_current_user)],
-):
-    if current_user.disabled:
-        raise HTTPException(status_code=400, detail="Inactive user")
-    return current_user
+# --- Worlds -----------------------------------------------------------------
+# Plain `def` on purpose: these block, and FastAPI runs them in a thread pool.
+
+WORLDS = load_worlds()
+LoggedIn = Depends(get_current_user)
 
 
+def find_world(name: str) -> World:
+    if name not in WORLDS:
+        raise HTTPException(status_code=404, detail=f"No world called '{name}'")
+    return WORLDS[name]
 
-@app.post("/tetracubed/start")
-async def tetracubed_start(current_user: str = Depends(get_current_user)):
-    """
-    Starts the Tetracubed Server
-    """
+
+def submit(world: World, action: str) -> operations.Operation:
+    if world.external:
+        raise HTTPException(status_code=400, detail=f"{world.name} isn't hosted here")
     try:
-        # Create workspace using local program (__main__.py)
-        stack = auto.create_or_select_stack(stack_name=stack_name, project_name="tetracubed-api", program=create_pulumi_program, work_dir=work_dir)
-        stack.add_environments("tetracubed-api/dev")
-
-        logger.info(f"Stack created/selected: {stack.name}")
-
-        # REQUIRE Pulumi ESC - fail fast if not configured
-        environments = stack.list_environments()
-
-        if not environments or len(environments) == 0:
-            error_msg = (
-                f"Pulumi ESC environment is REQUIRED but not configured for stack '{stack_name}'. "
-                f"Please configure ESC using: pulumi config env add <environment-name> "
-                f"See PULUMI_ESC_SETUP.md for instructions."
-            )
-            logger.error(error_msg)
-            raise HTTPException(
-                status_code=500,
-                detail=error_msg
-            )
-
-        logger.info(f"✓ Using Pulumi ESC environment(s): {environments}")
-
-        # OPTIONAL: Override ESC config with environment variables
-        # ESC provides all required secrets:
-        #   - tetracubed-api:s3_bucket_name
-        #   - tetracubed-api:datasync_s3_bucket_access_role
-        #   - tetracubed-api:ops_list
-        # These environment variable overrides are OPTIONAL (only for local testing)
-        config_values = {}
-
-        # AWS region override (optional). AWS_REGION is also read directly by
-        # boto3 inside the dynamic providers, so a single env var configures
-        # both the Pulumi AWS provider and the raw boto3 calls.
-        if "AWS_REGION" in os.environ:
-            stack.set_config("aws:region", auto.ConfigValue(os.environ["AWS_REGION"]))
-
-        # Optional overrides for non-secret values (only if you want to override ESC)
-        if "VPC_CIDR" in os.environ:
-            config_values["vpc_cidr"] = auto.ConfigValue(os.environ["VPC_CIDR"])
-
-        if "ECS_CLUSTER_NAME" in os.environ:
-            config_values["cluster_name"] = auto.ConfigValue(os.environ["ECS_CLUSTER_NAME"])
-
-        if "ECS_TASK_CPU" in os.environ:
-            config_values["cpu"] = auto.ConfigValue(os.environ["ECS_TASK_CPU"])
-
-        if "ECS_TASK_MEMORY" in os.environ:
-            config_values["memory"] = auto.ConfigValue(os.environ["ECS_TASK_MEMORY"])
-
-        if "ECS_CPU_ARCHITECTURE" in os.environ:
-            config_values["cpu_architecture"] = auto.ConfigValue(os.environ["ECS_CPU_ARCHITECTURE"])
-
-        if "MINECRAFT_VERSION" in os.environ:
-            config_values["minecraft_version"] = auto.ConfigValue(os.environ["MINECRAFT_VERSION"])
-
-        if "MINECRAFT_MAX_PLAYERS" in os.environ:
-            config_values["minecraft_max_players"] = auto.ConfigValue(os.environ["MINECRAFT_MAX_PLAYERS"])
-
-        if "RCON_STARTUP_COMMANDS" in os.environ:
-            config_values["startup_commands"] = auto.ConfigValue(os.environ["RCON_STARTUP_COMMANDS"])
-
-        if "MODRINTH_PROJECTS" in os.environ:
-            config_values["modrinth_projects"] = auto.ConfigValue(os.environ["MODRINTH_PROJECTS"])
-        
-        if "OPS_LIST" in os.environ:
-            config_values["ops_list"] = auto.ConfigValue(os.environ["OPS_LIST"], secret=True)
-
-        # Only set config values if there are any overrides
-        if config_values:
-            stack.set_all_config(config_values)
-            logger.info(f"Applied {len(config_values)} config overrides from environment variables")
-
-        logger.info("Running stack.up()...")
-        up_res = stack.up(on_output=print)
-
-        logger.info(f"Stack update complete. Summary: {up_res.summary}")
-
-        outputs = stack.outputs()
-        logger.info(f"Stack outputs: {outputs}")
-
-        # Everything executed automatically during pulumi up:
-        # 1. ✓ World data loaded from S3 to EFS
-        # 2. ✓ ECS service started
-        # 3. ✓ DNS updated
-        public_ip = outputs["public_ip"].value
-        hostname = outputs["hostname"].value
-
-        logger.info(f"✓ World data loaded from S3 to EFS")
-        logger.info(f"✓ ECS service started")
-        logger.info(f"✓ Public IP: {public_ip}")
-        logger.info(f"✓ DNS updated: {hostname} -> {public_ip}")
-
-        return {"message": "Tetracubed server started successfully", "public_ip": public_ip}
-
-    except Exception as e:
-        logger.exception(f"Failed to provision: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-    
+        return operations.submit(world, action)
+    except operations.Busy as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 
+def describe(world: World) -> dict:
+    operation = operations.latest(world.name)
+    live = mod_link.current(world.name)
+    outputs = {} if world.external else provision.world_outputs(world)
 
-@app.post("/tetracubed/stop")
-async def tetracubed_stop(current_user: str = Depends(get_current_user)):
-    """
-    Stops the Tetracubed Server
-    """
-    try:
-        # Select existing stack using local program
-        stack = auto.create_or_select_stack(stack_name=stack_name, project_name="tetracubed-api", program=create_pulumi_program, work_dir=work_dir)
-        stack.add_environments("tetracubed-api/dev")
-
-        # During pulumi destroy:
-        # 1. ECS service stops automatically (desired count -> 0)
-        # 2. DataSync EFS->S3 saves world data
-        # 3. Infrastructure is destroyed
-        destroy_res = stack.destroy(on_output=print)
-
-        logger.info(f"Stack destroyed. Summary: {destroy_res.summary}")
-
-        return {"message": "Tetracubed server stopped successfully"}
-
-    except Exception as e:
-        logger.exception(f"Failed to deprovision: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    if operation and not operation.done.is_set():
+        state = "starting" if operation.action == "start" else "stopping"
+    elif operation and operation.error:
+        state = "failed"
+    elif live or outputs.get("public_ip"):
+        state = "running"
+    else:
+        state = "stopped"
+    return {
+        "name": world.name,
+        "state": state,
+        "external": world.external,
+        "error": operation.error if operation else None,
+        "address": world.hostname or outputs.get("hostname") or outputs.get("public_ip"),
+        "live": live.model_dump(exclude={"events"}) if live else None,
+    }
 
 
-@app.get("/tetracubed/resources")
-def show_resources(current_user: str = Depends(get_current_user)):
-    """Shows All Tetracubed Resources"""
-    try:
-        # Select stack using local program
-        stack = auto.create_or_select_stack(stack_name=stack_name, project_name="tetracubed-api", program=create_pulumi_program, work_dir=work_dir)
-        stack.add_environments("tetracubed-api/dev")
+@app.get("/worlds", dependencies=[LoggedIn])
+def list_worlds():
+    return [describe(world) for world in WORLDS.values()]
 
-        outputs = stack.outputs()
 
-        return {
-            "stack_name": stack.name,
-            "outputs": {k: v.value for k, v in outputs.items()}
-        }
-    except auto.StackNotFoundError:
-        return {"message": "No resources found. Stack does not exist."}
-    except Exception as e:
-        logger.error(f"Failed to get resources: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+@app.get("/worlds/{name}", dependencies=[LoggedIn])
+def get_world(name: str):
+    return describe(find_world(name))
+
+
+@app.post("/worlds/{name}/start", status_code=202, dependencies=[LoggedIn])
+def start_world(name: str):
+    submit(find_world(name), "start")
+    return {"message": f"{name} is starting"}
+
+
+@app.post("/worlds/{name}/stop", status_code=202, dependencies=[LoggedIn])
+def stop_world(name: str):
+    submit(find_world(name), "stop")
+    return {"message": f"{name} is stopping"}
+
+
+# --- tetracubed-core mod ----------------------------------------------------
+
+@app.post("/mod/report")
+def mod_report(report: mod_link.Report, token: Annotated[str, Depends(oauth2_scheme)]):
+    world = mod_link.authenticate(token, WORLDS)
+    if not world:
+        raise HTTPException(status_code=401, detail="Invalid mod token")
+    last = operations.latest(world.name)
+    # If a stop failed, leave it for a person rather than retrying on every report.
+    stopping = last and last.action == "stop"
+    if world.auto_stop_minutes and not stopping and report.idle_seconds >= world.auto_stop_minutes * 60:
+        try:
+            submit(world, "stop")
+        except HTTPException:
+            pass  # hosted elsewhere, or still starting
+    return {"commands": mod_link.receive(world, report)}
+
+
+@app.get("/worlds/{name}/mod-token", dependencies=[LoggedIn])
+def get_mod_token(name: str):
+    """For servers hosted elsewhere. ECS worlds are given theirs automatically."""
+    return {"token": mod_link.mod_token(find_world(name))}
+
+
+# --- Used by the current Discord bot: default world, waits for the result ----
+
+def run_default(action: str) -> dict:
+    operation = submit(find_world(DEFAULT_WORLD), action)
+    operation.done.wait()
+    if operation.error:
+        raise HTTPException(status_code=500, detail=operation.error)
+    return operation.result
+
+
+@app.post("/tetracubed/start", dependencies=[LoggedIn])
+def tetracubed_start():
+    return run_default("start")
+
+
+@app.post("/tetracubed/stop", dependencies=[LoggedIn])
+def tetracubed_stop():
+    return run_default("stop")
+
+
+@app.get("/tetracubed/resources", dependencies=[LoggedIn])
+def show_resources():
+    world = find_world(DEFAULT_WORLD)
+    return {"stack_name": world.stack_name, "outputs": provision.world_outputs(world)}
