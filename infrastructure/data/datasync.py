@@ -1,132 +1,84 @@
+import pulumi
 import pulumi_aws as aws
 from pulumi import ComponentResource, ResourceOptions
-import pulumi
+
+# ops.json is left out on purpose: it is rebuilt from OPS on every start.
+SAVED_PATHS = "|".join([
+    "/world",
+    "/config",
+    "/server.properties",
+    "/whitelist.json",
+    "/banned-players.json",
+    "/banned-ips.json",
+])
+
+TASK_OPTIONS = {
+    "atime": "BEST_EFFORT",
+    "gid": "INT_VALUE",
+    "log_level": "BASIC",
+    "mtime": "PRESERVE",
+    "object_tags": "PRESERVE",
+    "overwrite_mode": "ALWAYS",
+    "posix_permissions": "PRESERVE",
+    "preserve_deleted_files": "PRESERVE",
+    "preserve_devices": "NONE",
+    "security_descriptor_copy_flags": "NONE",
+    "task_queueing": "ENABLED",
+    "transfer_mode": "CHANGED",
+    "uid": "INT_VALUE",
+    "verify_mode": "ONLY_FILES_TRANSFERRED",
+}
 
 
 class DataSyncComponent(ComponentResource):
-    def __init__(
-        self,
-        name: str,
-        config,
-        vpc_component,
-        security_groups,
-        efs_component,
-        opts: ResourceOptions = None,
-    ):
+    """Copies one world between its S3 folder and its EFS file system."""
+
+    def __init__(self, name: str, config, base: dict, efs, s3_prefix: str,
+                 opts: ResourceOptions = None):
         super().__init__("custom:data:DataSync", name, None, opts)
+        child = ResourceOptions(parent=self)
 
-        # Get current account ID
-        current_account = aws.get_caller_identity()
-        self.account_id = current_account.account_id
-        self.region = aws.get_region().region
+        account = aws.get_caller_identity().account_id
+        region = aws.get_region().region
 
-        # S3 Location
-        self.s3_location = aws.datasync.S3Location(
+        s3 = aws.datasync.S3Location(
             f"{name}-s3-location",
-            s3_bucket_arn=config.s3_bucket_name.apply(
-                lambda bucket_name: f"arn:aws:s3:::{bucket_name}"
-            ),
+            s3_bucket_arn=config.s3_bucket_name.apply(lambda bucket: f"arn:aws:s3:::{bucket}"),
             s3_config={
                 "bucket_access_role_arn": pulumi.Output.all(
-                    role_template=config.datasync_s3_bucket_access_role,
-                    account_id=self.account_id,
-                    bucket_name=config.s3_bucket_name
+                    config.datasync_s3_bucket_access_role, config.s3_bucket_name
                 ).apply(
-                    lambda args: args["role_template"]
-                        .replace("{account_id}", args["account_id"])
-                        .replace("{bucket_name}", args["bucket_name"])
+                    lambda args: args[0]
+                    .replace("{account_id}", account)
+                    .replace("{bucket_name}", args[1])
                 ),
             },
             s3_storage_class="STANDARD",
-            subdirectory="/",
-            opts=ResourceOptions(parent=self),
+            subdirectory=s3_prefix,
+            opts=child,
         )
-
-        # EFS Location
-        self.efs_location = aws.datasync.EfsLocation(
+        efs_location = aws.datasync.EfsLocation(
             f"{name}-efs-location",
             ec2_config={
-                "security_group_arns": [security_groups.efs_sg.arn],
-                "subnet_arn": vpc_component.public_subnet.arn,
+                "security_group_arns": [base["efs_sg_arn"]],
+                "subnet_arn": base["subnet_arn"],
             },
-            efs_file_system_arn=efs_component.efs.arn,
+            efs_file_system_arn=efs.efs.arn,
             in_transit_encryption="NONE",
-            opts=ResourceOptions(
-                parent=self, depends_on=[efs_component.efs_mount_target]
-            ),
+            opts=ResourceOptions(parent=self, depends_on=[efs.efs_mount_target]),
         )
 
-        # EFS to S3 Task (Backup)
-        self.efs_to_s3_task = aws.datasync.Task(
-            f"{name}-efs-to-s3",
-            cloudwatch_log_group_arn=pulumi.Output.all(
-                self.region, self.account_id
-            ).apply(
-                lambda args: f"arn:aws:logs:{args[0]}:{args[1]}:log-group:/aws/datasync"
-            ),
-            destination_location_arn=self.s3_location.arn,
-            includes={
-                "filter_type": "SIMPLE_PATTERN",
-                "value": "/world|/config",
-            },
-            name="EFS - S3",
-            options={
-                "atime": "BEST_EFFORT",
-                "gid": "INT_VALUE",
-                "log_level": "BASIC",
-                "mtime": "PRESERVE",
-                "object_tags": "PRESERVE",
-                "overwrite_mode": "ALWAYS",
-                "posix_permissions": "PRESERVE",
-                "preserve_deleted_files": "PRESERVE",
-                "preserve_devices": "NONE",
-                "security_descriptor_copy_flags": "NONE",
-                "task_queueing": "ENABLED",
-                "transfer_mode": "CHANGED",
-                "uid": "INT_VALUE",
-                "verify_mode": "ONLY_FILES_TRANSFERRED",
-            },
-            source_location_arn=self.efs_location.arn,
-            opts=ResourceOptions(parent=self),
-        )
+        def task(label, source, destination):
+            return aws.datasync.Task(
+                f"{name}-{label}",
+                name=f"{name} {label}",
+                source_location_arn=source.arn,
+                destination_location_arn=destination.arn,
+                cloudwatch_log_group_arn=f"arn:aws:logs:{region}:{account}:log-group:/aws/datasync",
+                includes={"filter_type": "SIMPLE_PATTERN", "value": SAVED_PATHS},
+                options=TASK_OPTIONS,
+                opts=child,
+            )
 
-        # S3 to EFS Task (Restore)
-        self.s3_to_efs_task = aws.datasync.Task(
-            f"{name}-s3-to-efs",
-            cloudwatch_log_group_arn=pulumi.Output.all(
-                self.region, self.account_id
-            ).apply(
-                lambda args: f"arn:aws:logs:{args[0]}:{args[1]}:log-group:/aws/datasync"
-            ),
-            destination_location_arn=self.efs_location.arn,
-            includes={
-                "filter_type": "SIMPLE_PATTERN",
-                "value": "/world|/config",
-            },
-            name="S3 - EFS",
-            options={
-                "atime": "BEST_EFFORT",
-                "gid": "INT_VALUE",
-                "log_level": "BASIC",
-                "mtime": "PRESERVE",
-                "object_tags": "PRESERVE",
-                "overwrite_mode": "ALWAYS",
-                "posix_permissions": "PRESERVE",
-                "preserve_deleted_files": "PRESERVE",
-                "preserve_devices": "NONE",
-                "security_descriptor_copy_flags": "NONE",
-                "task_queueing": "ENABLED",
-                "transfer_mode": "CHANGED",
-                "uid": "INT_VALUE",
-                "verify_mode": "ONLY_FILES_TRANSFERRED",
-            },
-            source_location_arn=self.s3_location.arn,
-            opts=ResourceOptions(parent=self),
-        )
-
-        self.register_outputs(
-            {
-                "efs_to_s3_task_arn": self.efs_to_s3_task.arn,
-                "s3_to_efs_task_arn": self.s3_to_efs_task.arn,
-            }
-        )
+        self.efs_to_s3_task = task("efs-to-s3", efs_location, s3)
+        self.s3_to_efs_task = task("s3-to-efs", s3, efs_location)

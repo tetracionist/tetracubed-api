@@ -4,7 +4,7 @@ from pulumi import ComponentResource, ResourceOptions
 
 
 class EfsComponent(ComponentResource):
-    def __init__(self, name: str, config, vpc_component, security_groups, opts: ResourceOptions = None):
+    def __init__(self, name: str, base: dict, opts: ResourceOptions = None):
         super().__init__("custom:storage:EFS", name, None, opts)
 
         self.efs = aws.efs.FileSystem(
@@ -15,15 +15,15 @@ class EfsComponent(ComponentResource):
                 }
             ],
             # No creation_token - AWS auto-generates a stable one (prevents rotation on updates)
-            tags={"Name": "minecraft-efs"},
+            tags={"Name": f"minecraft-{name}"},
             opts=ResourceOptions(parent=self)  # No protection - EFS is ephemeral storage
         )
 
         self.efs_mount_target = aws.efs.MountTarget(
             "efsMountTarget",
             file_system_id=self.efs.id,
-            subnet_id=vpc_component.public_subnet.id,
-            security_groups=[security_groups.efs_sg.id],
+            subnet_id=base["subnet_id"],
+            security_groups=[base["efs_sg_id"]],
             opts=ResourceOptions(parent=self)
         )
 
