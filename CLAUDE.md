@@ -27,7 +27,8 @@ Pulumi state and secrets come from **Pulumi Cloud / ESC** (`tetracubed-api/dev`)
 | `main.py` | HTTP endpoints and auth |
 | `worlds.json` / `worlds.py` | The list of worlds and their settings |
 | `operations.py` | Runs `provision.py` as a background process, one operation per world |
-| `provision.py` | Pulumi programs, plus start/stop |
+| `provision.py` | Pulumi programs, plus start/pause/stop |
+| `watcher.py` | Pauses empty worlds, and repairs a crashed one's address |
 | `mod_link.py` | Reports from, and commands to, the `tetracubed-core` mod |
 | `backups.py` | S3 backups for servers hosted elsewhere, uploaded by the mod |
 | `infrastructure/` | Pulumi components and dynamic providers |
@@ -51,11 +52,21 @@ Rules that protect world data:
 - The `depends_on` chain must keep that order. Saving before the server has stopped loses progress.
 - `efs-to-s3-auto` depends on the load, so a world that failed to load is never saved over the good copy.
 - If a save fails, the destroy stops and EFS is kept. Never make a failed save non-fatal.
+- `DataSyncExecutionProvider.update` must keep the recorded values. Pulumi's default `update` erases them, and the next stop then skips the save and deletes the world.
 - Wait for tasks to be `STOPPED`; the `services_stable` waiter returns while Minecraft is still saving.
 - `STOP_DURATION` must stay below the container's `stopTimeout` (120, Fargate's maximum).
 - `aws.ecs.Service` stays at `desired_count=0`; `EcsServiceManager` does the scaling.
 - Starting a running world only updates the service manager and DNS (to repair the address after a crash). A full update could replace the container under the players.
 - Providers are pickled **by module path** into stack state. Don't move or rename `infrastructure/*/*_provider.py` or their classes while a world is running.
+
+### Pausing
+
+`pause` deletes only `ddns-update`, `ecs-service-manager` and `efs-to-s3-auto`. That stops the server and saves to S3 but keeps EFS, so the next start skips the download. A paused world has no save step, so a later `stop` just deletes the storage.
+
+`watcher.py` runs inside the API and pings each running server every minute, using the Minecraft server list protocol:
+- Empty for `pause_minutes` (default 15, 0 = off): pause.
+- Unreachable for 5 minutes: run `start`, which finds a crashed server's new address. Unreachable for 30: pause. A server with `enable-status=false` looks unreachable, so leave that on.
+- Paused for `keep_paused_days` (default 7, 0 = never): stop fully.
 
 ### Worlds
 

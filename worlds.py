@@ -30,6 +30,8 @@ class World(BaseModel):
     startup_commands: list[str] | None = None
     modrinth_projects: list[str] | None = None
     mods: list[str] = []            # extra .jar URLs; tetracubed-core is added automatically
+    pause_minutes: int = 15         # pause when empty this long; 0 turns it off
+    keep_paused_days: int = 7       # then stop fully, which deletes its storage; 0 = never
     auto_stop_minutes: int | None = None  # stop when empty this long; needs the mod
     backup_hours: int | None = None       # back up this often, if anyone has played
     backup_max_gb: int = 20
