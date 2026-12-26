@@ -28,7 +28,8 @@ Pulumi state and secrets come from **Pulumi Cloud / ESC** (`tetracubed-api/dev`)
 | `worlds.json` / `worlds.py` | The list of worlds and their settings |
 | `operations.py` | Runs `provision.py` as a background process, one operation per world |
 | `provision.py` | Pulumi programs, plus start/pause/stop |
-| `watcher.py` | Pauses empty worlds, and repairs a crashed one's address |
+| `watcher.py` | Remembers what's running, pauses empty worlds, and repairs a crashed one's address |
+| `players.py` | Who's playing: from the mod if it's connected, otherwise by asking Minecraft |
 | `mod_link.py` | Reports from, and commands to, the `tetracubed-core` mod |
 | `backups.py` | S3 backups for servers hosted elsewhere, uploaded by the mod |
 | `infrastructure/` | Pulumi components and dynamic providers |
@@ -63,14 +64,14 @@ Rules that protect world data:
 
 `pause` deletes only `ddns-update`, `ecs-service-manager` and `efs-to-s3-auto`. That stops the server and saves to S3 but keeps EFS, so the next start skips the download. A paused world has no save step, so a later `stop` just deletes the storage.
 
-`watcher.py` runs inside the API and pings each running server every minute, using the Minecraft server list protocol:
+`watcher.py` runs inside the API and checks each running server every minute:
 - Empty for `pause_minutes` (default 15, 0 = off): pause.
 - Unreachable for 5 minutes: run `start`, which finds a crashed server's new address. Unreachable for 30: pause. A server with `enable-status=false` looks unreachable, so leave that on.
 - Paused for `keep_paused_days` (default 7, 0 = never): stop fully.
 
 ### Worlds
 
-Settings resolve as `worlds.json`, then environment variable, then ESC (`config/config.py`). The default world keeps `s3_prefix: "/"`, its original place at the top of the bucket; others default to `/worlds/<name>/`. Only paths in `SAVED_PATHS` (`infrastructure/data/datasync.py`) survive a stop. `external: true` is a server hosted elsewhere that only reports in through the mod.
+Settings resolve as `worlds.json`, then environment variable, then ESC (`config/config.py`). The default world keeps `s3_prefix: "/"`, its original place at the top of the bucket; others default to `/worlds/<name>/`. Only paths in `SAVED_PATHS` (`infrastructure/data/datasync.py`) survive a stop. `external: true` is a server hosted elsewhere, which can't be started here. `address_env` names the variable holding its address. Never return or log that address, including through connection errors: it may be someone's home, and the deploy logs are public.
 
 ### Installing the mod
 
@@ -84,6 +85,8 @@ Set `backup_hours` on a world to turn them on. The API asks the mod for a backup
 - AWS keys come from opening the ESC environment, which must expose `AWS_ACCESS_KEY_ID` etc. as `environmentVariables`. Its role needs to manage the bucket (`tetracubed-backups-*`) and its objects.
 
 Restoring is manual: `GET /worlds/<name>/backups/<backup>` returns a download link; steps are in the mod's README.
+
+`GET /worlds/<name>` is where the bot gets status and players, so it never contacts a game server itself. It answers from the watcher's memory, because Pulumi is slow.
 
 The `/tetracubed/*` endpoints are for the current Discord bot: default world only, and they wait for the result.
 

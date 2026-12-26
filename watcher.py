@@ -1,7 +1,6 @@
 """Pauses worlds nobody is playing on, so a forgotten server doesn't run up a bill.
 
-Once a minute, asks each running server how many players are on, the same way the
-Minecraft server list does. Works without the mod.
+Checks each running server once a minute. Works without the mod (see players.py).
 """
 import threading
 import time
@@ -9,25 +8,35 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from loguru import logger
-from mcstatus import JavaServer
 
 import mod_link
 import operations
+import players
 import provision
-from worlds import World
+from worlds import DEFAULT_WORLD, World
 
 CHECK_SECONDS = 60
 REFRESH = 10 * 60       # how often to ask Pulumi what's running; it's slow
+REFRESH_FAILED = 2 * 60
 REPAIR_AFTER = 5 * 60   # unreachable: a crashed server comes back on a new address
 GIVE_UP_AFTER = 30 * 60  # still unreachable: pause it, since nobody can join anyway
 RETRY = 60 * 60         # after a failed pause or stop
 
 
 @dataclass
+class Status:
+    state: str = "unknown"  # running, paused, stopped, or unknown if Pulumi didn't answer
+    address: str | None = None
+    hostname: str | None = None
+    paused_since: datetime | None = None
+    legacy: bool = False    # on the old single stack, which can't pause
+
+
+@dataclass
 class Watch:
     operation: operations.Operation | None = None  # the last one we've seen
-    status: tuple[str, str | datetime | None] = ("stopped", None)
-    refreshed: float | None = None
+    status: Status | None = None
+    refresh_at: float = 0
     empty_since: float | None = None
     unreachable_since: float | None = None
     repaired: bool = False
@@ -35,6 +44,7 @@ class Watch:
 
 
 _watches: dict[str, Watch] = {}
+_lock = threading.Lock()  # one Pulumi question at a time; this runs on a small server
 
 
 def run(worlds: dict[str, World]) -> None:
@@ -49,63 +59,79 @@ def run(worlds: dict[str, World]) -> None:
         time.sleep(CHECK_SECONDS)
 
 
-def world_status(world: World) -> tuple[str, str | datetime | None]:
-    """("running", address), ("paused", since) or ("stopped", None)."""
+def ask_pulumi(world: World) -> Status:
     stack = provision.existing_stack(world.stack_name)
     state = provision.world_state(stack)
     if state == "running":
-        return state, provision.outputs(stack).get("public_ip")
+        found = provision.outputs(stack)
+        return Status(state, found.get("public_ip"), found.get("hostname"))
     if state == "paused":
         # Pulumi remembers when its last operation ended, so this survives a restart.
         info = stack.info()
-        return state, info.end_time.replace(tzinfo=timezone.utc) if info and info.end_time else None
-    return state, None
+        ended = info.end_time.replace(tzinfo=timezone.utc) if info and info.end_time else None
+        return Status(state, paused_since=ended)
+    if world.name == DEFAULT_WORLD:
+        found = provision.outputs(provision.existing_stack(provision.LEGACY_STACK))
+        if address := found.get("public_ip"):
+            return Status("running", address, found.get("hostname"), legacy=True)
+    return Status("stopped")
 
 
-def players_online(address: str) -> int:
-    return JavaServer(address, 25565, timeout=5).status().players.online
+def refresh(world: World, now: float) -> Watch:
+    """What's running, from memory if we asked recently. While an operation is in
+    progress the answer is out of date, and is asked for again once it's done."""
+    with _lock:
+        watch = _watches.setdefault(world.name, Watch())
+        operation = operations.latest(world.name)
+        if operation is not watch.operation:  # someone started, paused or stopped it
+            watch = _watches[world.name] = Watch(operation=operation)
+        if operation and not operation.done.is_set():
+            watch.refresh_at = 0
+        elif now >= watch.refresh_at:
+            try:
+                watch.status = ask_pulumi(world)
+                watch.refresh_at = now + REFRESH
+            except Exception as e:
+                logger.warning(f"Couldn't ask Pulumi about {world.name}: {str(e)[-300:]}")
+                watch.status = Status()
+                watch.refresh_at = now + REFRESH_FAILED
+        return watch
 
 
 def check(world: World, now: float) -> None:
-    watch = _watches.setdefault(world.name, Watch())
-    operation = operations.latest(world.name)
-    if operation is not watch.operation:  # someone started, paused or stopped it
-        watch = _watches[world.name] = Watch(operation=operation)
-    if operation and not operation.done.is_set():
-        watch.refreshed = None
+    watch = refresh(world, now)
+    if watch.operation and not watch.operation.done.is_set():
+        return
+    status = watch.status
+    if status.legacy or now < watch.wait_until:
         return
 
-    if watch.refreshed is None or now - watch.refreshed >= REFRESH:
-        watch.refreshed = now  # first, so that a failure isn't retried every minute
-        watch.status = ("unknown", None)
-        watch.status = world_status(world)
-    state, detail = watch.status
-    if now < watch.wait_until:
-        return
-
-    if state == "running" and world.pause_minutes:
-        check_running(world, watch, detail, now)
-    elif state == "paused" and world.keep_paused_days and detail:
-        if datetime.now(timezone.utc) - detail >= timedelta(days=world.keep_paused_days):
+    if status.state == "running" and world.pause_minutes:
+        check_running(world, watch, now)
+    elif status.state == "paused" and world.keep_paused_days and status.paused_since:
+        if datetime.now(timezone.utc) - status.paused_since >= timedelta(days=world.keep_paused_days):
             act(world, watch, "stop", now, f"has been paused for {world.keep_paused_days} days. Its world is safe in S3")
 
 
-def check_running(world: World, watch: Watch, address: str, now: float) -> None:
-    try:
-        players = players_online(address)
-    except Exception:
-        watch.empty_since = None
+def check_running(world: World, watch: Watch, now: float) -> None:
+    answer = players.reachable(world, watch.status.address)
+    playing = players.with_mod(world, answer)
+
+    if answer:
+        watch.unreachable_since, watch.repaired = None, False
+    else:
+        # The mod still reporting means it's up, but players may have a dead address.
         watch.unreachable_since = watch.unreachable_since or now
         down = now - watch.unreachable_since
-        if down >= GIVE_UP_AFTER:
+        if not playing and down >= GIVE_UP_AFTER:
             act(world, watch, "pause", now, "hasn't responded for 30 minutes")
-        elif down >= REPAIR_AFTER and not watch.repaired:
+            return
+        if down >= REPAIR_AFTER and not watch.repaired:
             watch.repaired = True
             act(world, watch, "start", now)  # on a running world, only repairs its address
-        return
+            return
 
-    watch.unreachable_since, watch.repaired = None, False
-    if players:
+    if not playing or playing.online:
         watch.empty_since = None
         return
     watch.empty_since = watch.empty_since or now
@@ -118,7 +144,7 @@ def act(world: World, watch: Watch, action: str, now: float, reason: str = "") -
         watch.operation = operations.submit(world, action)
     except operations.Busy:
         return
-    watch.refreshed = None
+    watch.refresh_at = 0
     logger.info(f"{world.name}: automatic {action} {reason}")
     if reason:
         watch.wait_until = now + RETRY  # only matters if it fails

@@ -19,6 +19,7 @@ class World(BaseModel):
 
     name: str
     external: bool = False          # hosted elsewhere: reports in, can't be started here
+    address_env: str | None = None  # external only: variable holding its address, kept out of this public file
     s3_prefix: str = ""             # defaults to /worlds/<name>/
     hostname: str | None = None     # No-IP hostname
     cpu: int | None = None
