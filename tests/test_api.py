@@ -119,6 +119,11 @@ class ApiTest(unittest.TestCase):
         world = self.http.get("/worlds/friend", headers=self.user).json()
         self.assertEqual((world["state"], world["live"]["players"]), ("running", ["Sam"]))
 
+    def test_events_are_posted_in_order_as_one_message(self):
+        with mock.patch.object(mod_link, "_notify") as notify:
+            self.report(events=[{"type": "x", "message": m} for m in ("joined", "left")])
+        notify.assert_called_once_with("**creative**\njoined\nleft")
+
     def test_mod_tokens_are_per_world_and_revocable(self):
         good = mod_link.mod_token(self.worlds["creative"])
         self.assertEqual(self.report(token=good.replace("creative", "friend")).status_code, 401)

@@ -55,12 +55,12 @@ def authenticate(token: str, worlds: dict[str, World]) -> World | None:
 
 def receive(world: World, report: Report) -> list[dict]:
     _reports[world.name] = (time.monotonic(), report)
-    for event in report.events:
-        if event.type == "ready_to_stop":
-            if waiting := _ready_to_stop.get(world.name):
-                waiting.set()
-        elif event.message:
-            _notify(f"**[{world.name}]** {event.message}")
+    if any(event.type == "ready_to_stop" for event in report.events):
+        if waiting := _ready_to_stop.get(world.name):
+            waiting.set()
+    # One post per report keeps messages in order. Discord allows 2000 characters.
+    if lines := [event.message for event in report.events if event.message]:
+        _notify(f"**{world.name}**\n{chr(10).join(lines)}"[:2000])
     return _commands.pop(world.name, [])
 
 
