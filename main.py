@@ -9,6 +9,9 @@ from typing import Annotated
 from dotenv import load_dotenv
 
 load_dotenv()
+# Deploy logs are public, and by default loguru prints the values of variables,
+# secrets included, in tracebacks. Set before it loads; provision.py inherits it.
+os.environ["LOGURU_DIAGNOSE"] = "NO"
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Request, status
