@@ -11,6 +11,7 @@
   },
   "friends-world": {
     "external": true,
+    "address_env": "FRIEND_SERVER",
     "backup_hours": 24
   }
 }

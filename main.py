@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
@@ -8,6 +9,9 @@ from typing import Annotated
 from dotenv import load_dotenv
 
 load_dotenv()
+# Deploy logs are public, and by default loguru prints the values of variables,
+# secrets included, in tracebacks. Set before it loads; provision.py inherits it.
+os.environ["LOGURU_DIAGNOSE"] = "NO"
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Request, status
@@ -20,6 +24,7 @@ from pydantic import BaseModel, Field
 import backups
 import mod_link
 import operations
+import players
 import provision
 import watcher
 from worlds import DEFAULT_WORLD, World, load_worlds
@@ -151,27 +156,30 @@ def submit(world: World, action: str) -> operations.Operation:
 
 def describe(world: World) -> dict:
     operation = operations.latest(world.name)
-    live = mod_link.current(world.name)
-    outputs = {} if world.external else provision.world_outputs(world)
+    report = mod_link.current(world.name)
+    known, playing = watcher.Status(), None
 
     if operation and not operation.done.is_set():
         state = {"start": "starting", "pause": "pausing", "stop": "stopping"}[operation.action]
-    elif operation and operation.error:
-        state = "failed"
-    elif live or outputs.get("public_ip"):
-        state = "running"
-    elif outputs.get("paused"):
-        state = "paused"
+    elif world.external:
+        address = os.getenv(world.address_env or "")
+        playing = players.current(world, address)
+        state = "running" if playing else "stopped" if address else "unknown"
     else:
-        state = "stopped"
+        known = watcher.refresh(world, time.monotonic()).status or known
+        if known.address:
+            playing = players.current(world, known.address)
+        state = "failed" if operation and operation.error else known.state
     return {
         "name": world.name,
         "state": state,
         "external": world.external,
         "error": operation.error if operation else None,
         "last_backup": backups.state(world).last,
-        "address": world.hostname or outputs.get("hostname") or outputs.get("public_ip"),
-        "live": live.model_dump(exclude={"events"}) if live else None,
+        # Never an external server's: it may be someone's home.
+        "address": world.hostname or known.hostname or known.address,
+        "players": playing,  # None: not answering, or still starting up
+        "live": report.model_dump(exclude={"events"}) if report else None,
     }
 
 

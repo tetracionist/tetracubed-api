@@ -21,6 +21,7 @@ import backups
 import main
 import mod_link
 import operations
+import players
 import provision
 import watcher
 from infrastructure.data.datasync_provider import DataSyncExecutionProvider
@@ -132,23 +133,23 @@ class WatcherTest(unittest.TestCase):
         watcher._watches.clear()
         self.world = World(name="a")
         self.minute, self.players, self.done = 0, 0, []
-        self.status, self.error = ("running", "1.2.3.4"), None
-        self.enterContext(mock.patch.object(watcher, "world_status", side_effect=lambda _: self.status))
-        self.enterContext(mock.patch.object(watcher, "players_online", side_effect=self.ping))
+        self.status, self.error = watcher.Status("running", "1.2.3.4"), None
+        self.enterContext(mock.patch.object(watcher, "ask_pulumi", side_effect=lambda _: self.status))
+        self.enterContext(mock.patch.object(players, "ping", side_effect=self.ping))
         self.enterContext(mock.patch.object(watcher.mod_link, "notify"))
         self.enterContext(mock.patch.object(operations, "provision", side_effect=self.provision))
 
     def ping(self, _):
         if self.players is None:
             raise TimeoutError
-        return self.players
+        return players.Players(online=self.players, max=20, names=[])
 
     def provision(self, action, name):
         self.done.append((self.minute, action))
         if self.error:
             return {"error": self.error}
         if action != "start":
-            self.status = ("stopped", None)
+            self.status = watcher.Status("stopped")
         return {}
 
     def run_for(self, minutes):
@@ -201,21 +202,29 @@ class WatcherTest(unittest.TestCase):
 
     def test_paused_world_is_stopped_fully_after_a_week(self):
         now = datetime.now(timezone.utc)
-        self.status = ("paused", now - timedelta(days=6, hours=23))
+        self.status = watcher.Status("paused", paused_since=now - timedelta(days=6, hours=23))
         self.run_for(20)
         self.assertEqual(self.done, [])
-        self.status = ("paused", now - timedelta(days=7))
+        self.status = watcher.Status("paused", paused_since=now - timedelta(days=7))
         self.run_for(20)
         self.assertEqual([action for _, action in self.done], ["stop"])
 
     def test_pulumi_being_down_is_not_mistaken_for_an_empty_server(self):
-        with mock.patch.object(watcher, "world_status", side_effect=RuntimeError) as status:
-            for _ in range(20):
-                try:
-                    self.run_for(1)
-                except RuntimeError:
-                    self.minute += 1
-        self.assertEqual((self.done, status.call_count), ([], 2))
+        with mock.patch.object(watcher, "ask_pulumi", side_effect=RuntimeError) as asked:
+            self.run_for(20)
+        self.assertEqual((self.done, asked.call_count), ([], 10))
+
+    def test_players_the_mod_can_see_keep_an_unreachable_server_up(self):
+        self.players = None
+        report = mod_link.Report(players=["Sam"])
+        with mock.patch.object(mod_link, "current", return_value=report):
+            self.run_for(60)
+        self.assertEqual(self.done, [(5, "start")])
+
+    def test_the_old_stack_is_left_alone(self):
+        self.status.legacy = True
+        self.run_for(60)
+        self.assertEqual(self.done, [])
 
 
 class FakeS3:
@@ -340,7 +349,10 @@ class ApiTest(unittest.TestCase):
             state.clear()
         worlds = worlds_from({"tetracubed": {}, "creative": {}, "friend": {"external": True}})
         self.enterContext(mock.patch.object(main, "WORLDS", worlds))
-        self.enterContext(mock.patch.object(main.provision, "world_outputs", return_value={}))
+        for state in (watcher._watches, players._answers):
+            state.clear()
+        self.pulumi = self.enterContext(mock.patch.object(watcher, "ask_pulumi", return_value=watcher.Status("stopped")))
+        self.ping = self.enterContext(mock.patch.object(players, "ping", side_effect=TimeoutError("203.0.113.9")))
         self.worlds = worlds
         self.http = TestClient(main.app)
         self.user = {"Authorization": f"Bearer {main.create_access_token({'sub': 'alex'})}"}
@@ -388,6 +400,34 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.report("friend", players=["Sam"], max_players=5).json(), {"commands": []})
         world = self.http.get("/worlds/friend", headers=self.user).json()
         self.assertEqual((world["state"], world["live"]["players"]), ("running", ["Sam"]))
+
+    def world(self, name):
+        return self.http.get(f"/worlds/{name}", headers=self.user).json()
+
+    def test_players_come_from_the_mod_first_then_minecraft(self):
+        self.pulumi.return_value = watcher.Status("running", "1.2.3.4", "play.example")
+        self.assertEqual((self.world("creative")["state"], self.world("creative")["players"]), ("running", None))
+        players._answers.clear()
+        self.ping.side_effect = [players.Players(online=30, max=40, names=["Sam"], version="26.2")]
+        seen = self.world("creative")
+        self.assertEqual((seen["players"]["online"], seen["players"]["names"], seen["address"]), (30, ["Sam"], "play.example"))
+        self.report(players=["Sam", "Al"])
+        seen = self.world("creative")["players"]  # and the answer from Minecraft is reused
+        self.assertEqual((seen["online"], seen["names"], seen["max"], seen["version"]), (2, ["Sam", "Al"], 40, "26.2"))
+        self.assertEqual(self.pulumi.call_count, 1)
+
+    def test_external_server_never_gives_away_its_address(self):
+        self.assertEqual(self.world("friend")["state"], "unknown")  # no address set
+        self.worlds["friend"].address_env = "FRIEND_SERVER"
+        with mock.patch.dict(os.environ, FRIEND_SERVER="203.0.113.9"):
+            self.assertEqual(self.world("friend")["state"], "stopped")
+            self.assertNotIn("203.0.113", json.dumps(self.world("friend")))
+            players._answers.clear()
+            self.ping.side_effect = None
+            self.ping.return_value = players.Players(online=0, max=20, names=[])
+            self.assertEqual(self.world("friend")["state"], "running")
+            self.assertNotIn("203.0.113", json.dumps(self.world("friend")))
+        self.pulumi.assert_not_called()
 
     def test_events_are_posted_in_order_as_one_message(self):
         with mock.patch.object(mod_link, "notify") as notify:
