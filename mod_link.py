@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from worlds import World
 
+MOD_RELEASE = "https://api.github.com/repos/tetracionist/tetracubed-core/releases/latest"
 ONLINE_SECONDS = 45     # no report for this long means offline
 STOP_WARNING = 30       # countdown shown to players
 
@@ -44,6 +45,21 @@ def mod_token(world: World) -> str:
     message = f"mod:{world.name}:{world.token_version}".encode()
     signature = hmac.new(os.environ["JWT_SECRET_KEY"].encode(), message, hashlib.sha256)
     return f"{world.name}.{signature.hexdigest()}"
+
+
+def mod_jar(minecraft_version: str | None) -> str | None:
+    """The newest released mod jar for this Minecraft version. None if there isn't
+    one: a world should still start without the mod, and a dead link would stop it."""
+    try:
+        response = requests.get(MOD_RELEASE, timeout=10)
+        response.raise_for_status()
+        for asset in response.json()["assets"]:
+            if asset["name"].endswith(f"+{minecraft_version}.jar"):
+                return asset["browser_download_url"]
+        logger.warning(f"No tetracubed-core jar for Minecraft {minecraft_version}; starting without it")
+    except (requests.RequestException, KeyError) as e:
+        logger.warning(f"Couldn't look up the tetracubed-core mod ({type(e).__name__}); starting without it")
+    return None
 
 
 def authenticate(token: str, worlds: dict[str, World]) -> World | None:

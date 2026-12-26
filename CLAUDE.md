@@ -61,6 +61,10 @@ Rules that protect world data:
 
 Settings resolve as `worlds.json`, then environment variable, then ESC (`config/config.py`). The default world keeps `s3_prefix: "/"`, its original place at the top of the bucket; others default to `/worlds/<name>/`. Only paths in `SAVED_PATHS` (`infrastructure/data/datasync.py`) survive a stop. `external: true` is a server hosted elsewhere that only reports in through the mod.
 
+### Installing the mod
+
+When `PUBLIC_API_URL` is set, starting a world adds the newest `tetracubed-core` release jar that matches its `minecraft_version` (normally set in ESC), plus `fabric-api` if it's missing. With no matching jar, including when the version is unset or `LATEST`, the world starts without the mod.
+
 ### Backups
 
 Set `backup_hours` on a world to turn them on. The API asks the mod for a backup when one is due and someone has played, then issues presigned links per 32 MB part, so other people's servers never hold AWS keys. Rules worth keeping:

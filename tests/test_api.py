@@ -67,6 +67,25 @@ class StopServiceTest(unittest.TestCase):
         self.assertEqual(ecs.describe_tasks.call_count, 3)
 
 
+class ModJarTest(unittest.TestCase):
+    def find(self, version, **response):
+        with mock.patch.object(mod_link.requests, "get", **response):
+            return mod_link.mod_jar(version)
+
+    def test_picks_the_exact_minecraft_version(self):
+        names = ("1.21.10", "26.4.1", "26.4")
+        release = mock.Mock(json=lambda: {"assets": [
+            {"name": f"tetracubed-core-0.1.0+{n}.jar", "browser_download_url": n} for n in names
+        ]})
+        for name in names:
+            self.assertEqual(self.find(name, return_value=release), name)
+        for missing in ("1.21.1", "6.4", "LATEST", None):
+            self.assertIsNone(self.find(missing, return_value=release))
+
+    def test_github_being_down_does_not_stop_a_world_starting(self):
+        self.assertIsNone(self.find("26.4", side_effect=mod_link.requests.ConnectionError))
+
+
 class FakeS3:
     """Just enough S3 for backups.py. objects maps key -> (time, size)."""
 
