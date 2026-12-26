@@ -29,7 +29,7 @@ class World(BaseModel):
     difficulty: str | None = None
     startup_commands: list[str] | None = None
     modrinth_projects: list[str] | None = None
-    mods: list[str] = []            # direct .jar URLs, e.g. the tetracubed-core release
+    mods: list[str] = []            # extra .jar URLs; tetracubed-core is added automatically
     auto_stop_minutes: int | None = None  # stop when empty this long; needs the mod
     backup_hours: int | None = None       # back up this often, if anyone has played
     backup_max_gb: int = 20

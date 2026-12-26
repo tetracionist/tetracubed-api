@@ -22,7 +22,7 @@ import pulumi
 from loguru import logger
 from pulumi import automation as auto
 
-from mod_link import mod_token
+from mod_link import mod_jar, mod_token
 from worlds import DEFAULT_WORLD, World, load_worlds
 
 PROJECT = "tetracubed-api"
@@ -83,13 +83,17 @@ def world_program(world: World, base: dict):
     config = Config(world)
     efs = EfsComponent(world.name, base)
 
-    mod_env = {}
+    mod_env, mods = {}, list(world.mods)
     if os.getenv("PUBLIC_API_URL"):
         mod_env = {
             "TETRACUBED_API_URL": os.environ["PUBLIC_API_URL"],
             "TETRACUBED_TOKEN": mod_token(world),
         }
-    ecs = EcsComponent(world.name, config, base, efs, mod_env, world.mods)
+        if jar := mod_jar(config.minecraft_version):
+            mods.append(jar)
+            if not any(p.split(":")[0] == "fabric-api" for p in config.modrinth_projects):
+                config.modrinth_projects.append("fabric-api")  # the mod can't load without it
+    ecs = EcsComponent(world.name, config, base, efs, mod_env, mods)
     datasync = DataSyncComponent(world.name, config, base, efs, world.s3_prefix)
 
     load = DataSyncExecution(
