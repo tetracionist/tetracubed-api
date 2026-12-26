@@ -1,6 +1,6 @@
 """Pulumi Dynamic Provider for DataSync task execution"""
 import pulumi
-from pulumi.dynamic import ResourceProvider, CreateResult, Resource
+from pulumi.dynamic import ResourceProvider, CreateResult, DiffResult, UpdateResult, Resource
 import boto3
 from botocore.waiter import WaiterModel, create_waiter_with_client
 from loguru import logger
@@ -41,6 +41,10 @@ def create_waiter_config():
             }
         },
     }
+
+
+# What delete() needs to know, so it has to survive in the stack's state.
+RECORDED = ("task_arn", "task_name", "run_on_delete", "cluster_name", "service_name")
 
 
 class DataSyncExecutionProvider(ResourceProvider):
@@ -126,6 +130,14 @@ class DataSyncExecutionProvider(ResourceProvider):
             }
         )
 
+    def diff(self, id_: str, olds: dict, news: dict) -> DiffResult:
+        return DiffResult(changes=any(olds.get(k) != news.get(k) for k in RECORDED))
+
+    def update(self, id_: str, olds: dict, news: dict) -> UpdateResult:
+        """Copies nothing. Without this, Pulumi's default update erases what we
+        recorded, and the next stop would skip the save and delete the world."""
+        return UpdateResult(outs={**olds, **{k: news.get(k) for k in RECORDED}})
+
     def delete(self, id_: str, props: dict) -> None:
         """
         Executes DataSync task during 'pulumi destroy'.
@@ -136,6 +148,10 @@ class DataSyncExecutionProvider(ResourceProvider):
         task_arn = props.get("task_arn") or props.get("task_execution_arn")
         task_name = props.get("task_name", "datasync-task")
         run_on_delete = props.get("run_on_delete", False)
+
+        if "run_on_delete" not in props and id_.endswith("-skipped"):
+            # Only the save step skips its run on create, so this is one whose record is lost.
+            raise Exception("The save step has no record of what to save; refusing to delete the world")
 
         if not run_on_delete:
             logger.info(f"Skipping execution on delete for: {task_name}")

@@ -21,6 +21,9 @@ import backups
 import main
 import mod_link
 import operations
+import provision
+import watcher
+from infrastructure.data.datasync_provider import DataSyncExecutionProvider
 from infrastructure.ecs import ecs_service_provider
 from worlds import World, load_worlds
 
@@ -67,6 +70,28 @@ class StopServiceTest(unittest.TestCase):
         self.assertEqual(ecs.describe_tasks.call_count, 3)
 
 
+class SaveStepTest(unittest.TestCase):
+    def setUp(self):
+        self.provider = DataSyncExecutionProvider()
+        self.inputs = {"task_arn": "arn", "task_name": "save", "run_on_create": False,
+                       "run_on_delete": True, "cluster_name": None, "service_name": None}
+        self.enterContext(mock.patch.object(DataSyncExecutionProvider, "_execute_task"))
+
+    def test_still_saves_after_being_updated(self):
+        made = self.provider.create(self.inputs)
+        self.assertFalse(self.provider.diff(made.id, made.outs, self.inputs).changes)
+        updated = self.provider.update(made.id, made.outs, {**self.inputs, "task_arn": "new"})
+        self.provider._execute_task.assert_not_called()
+        self.provider.delete(made.id, updated.outs)
+        self.provider._execute_task.assert_called_once_with("new", "save", "DELETE")
+
+    def test_refuses_to_delete_a_world_it_has_no_record_of(self):
+        made = self.provider.create(self.inputs)
+        with self.assertRaises(Exception):
+            self.provider.delete(made.id, {})
+        self.assertTrue(self.provider.diff(made.id, {}, self.inputs).changes)  # a start repairs it
+
+
 class ModJarTest(unittest.TestCase):
     def find(self, version, **response):
         with mock.patch.object(mod_link.requests, "get", **response):
@@ -84,6 +109,113 @@ class ModJarTest(unittest.TestCase):
 
     def test_github_being_down_does_not_stop_a_world_starting(self):
         self.assertIsNone(self.find("26.4", side_effect=mod_link.requests.ConnectionError))
+
+
+class WorldStateTest(unittest.TestCase):
+    def state(self, *names):
+        urns = [f"urn:pulumi:world-a::tetracubed-api::some:Type::{name}" for name in names]
+        with mock.patch.object(provision, "resource_urns", return_value=urns):
+            return provision.world_state(None)
+
+    def test_state_comes_from_what_exists(self):
+        self.assertEqual(self.state(), "stopped")
+        self.assertEqual(self.state("a-efs"), "stopped")  # never finished loading
+        self.assertEqual(self.state("s3-to-efs-auto"), "paused")
+        self.assertEqual(self.state("s3-to-efs-auto", "efs-to-s3-auto", "ecs-service-manager"), "running")
+
+
+class WatcherTest(unittest.TestCase):
+    """Runs check() once a minute on a made-up clock."""
+
+    def setUp(self):
+        operations._latest.clear()
+        watcher._watches.clear()
+        self.world = World(name="a")
+        self.minute, self.players, self.done = 0, 0, []
+        self.status, self.error = ("running", "1.2.3.4"), None
+        self.enterContext(mock.patch.object(watcher, "world_status", side_effect=lambda _: self.status))
+        self.enterContext(mock.patch.object(watcher, "players_online", side_effect=self.ping))
+        self.enterContext(mock.patch.object(watcher.mod_link, "notify"))
+        self.enterContext(mock.patch.object(operations, "provision", side_effect=self.provision))
+
+    def ping(self, _):
+        if self.players is None:
+            raise TimeoutError
+        return self.players
+
+    def provision(self, action, name):
+        self.done.append((self.minute, action))
+        if self.error:
+            return {"error": self.error}
+        if action != "start":
+            self.status = ("stopped", None)
+        return {}
+
+    def run_for(self, minutes):
+        for _ in range(minutes):
+            watcher.check(self.world, 1000 + self.minute * 60)
+            if operation := operations.latest("a"):
+                operation.done.wait(2)
+            self.minute += 1
+
+    def test_pauses_once_after_the_full_time_empty(self):
+        self.run_for(60)
+        self.assertEqual(self.done, [(15, "pause")])
+
+    def test_someone_playing_restarts_the_clock(self):
+        self.run_for(14)
+        self.players = 1
+        self.run_for(30)
+        self.assertEqual(self.done, [])
+        self.players = 0
+        self.run_for(16)
+        self.assertEqual(self.done, [(59, "pause")])
+
+    def test_can_be_turned_off(self):
+        self.world.pause_minutes = 0
+        self.run_for(60)
+        self.assertEqual(self.done, [])
+
+    def test_unreachable_is_repaired_once_then_paused(self):
+        self.players = None
+        self.run_for(60)
+        self.assertEqual(self.done, [(5, "start"), (30, "pause")])
+
+    def test_repair_that_works_keeps_it_running(self):
+        self.players = None
+        self.run_for(6)
+        self.players = 2
+        self.run_for(60)
+        self.assertEqual(self.done, [(5, "start")])
+
+    def test_failed_pause_is_retried_hourly_not_every_minute(self):
+        self.error = "nope"
+        self.run_for(130)
+        self.assertEqual(self.done, [(15, "pause"), (75, "pause")])
+
+    def test_a_new_start_gets_the_full_time(self):
+        self.run_for(10)
+        operations.submit(self.world, "start").done.wait(2)
+        self.run_for(15)
+        self.assertEqual(self.done, [(10, "start")])
+
+    def test_paused_world_is_stopped_fully_after_a_week(self):
+        now = datetime.now(timezone.utc)
+        self.status = ("paused", now - timedelta(days=6, hours=23))
+        self.run_for(20)
+        self.assertEqual(self.done, [])
+        self.status = ("paused", now - timedelta(days=7))
+        self.run_for(20)
+        self.assertEqual([action for _, action in self.done], ["stop"])
+
+    def test_pulumi_being_down_is_not_mistaken_for_an_empty_server(self):
+        with mock.patch.object(watcher, "world_status", side_effect=RuntimeError) as status:
+            for _ in range(20):
+                try:
+                    self.run_for(1)
+                except RuntimeError:
+                    self.minute += 1
+        self.assertEqual((self.done, status.call_count), ([], 2))
 
 
 class FakeS3:

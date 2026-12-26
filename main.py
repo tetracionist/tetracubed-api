@@ -49,7 +49,14 @@ class UserInDB(User):
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    threading.Thread(target=watcher.run, args=(WORLDS,), daemon=True).start()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 def get_user(username: str):

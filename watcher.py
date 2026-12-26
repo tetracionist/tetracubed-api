@@ -19,7 +19,7 @@ from worlds import World
 CHECK_SECONDS = 60
 REFRESH = 10 * 60       # how often to ask Pulumi what's running; it's slow
 REPAIR_AFTER = 5 * 60   # unreachable: a crashed server comes back on a new address
-GIVE_UP_AFTER = 30 * 60 # still unreachable: pause it, since nobody can join anyway
+GIVE_UP_AFTER = 30 * 60  # still unreachable: pause it, since nobody can join anyway
 RETRY = 60 * 60         # after a failed pause or stop
 
 
@@ -58,7 +58,7 @@ def world_status(world: World) -> tuple[str, str | datetime | None]:
     if state == "paused":
         # Pulumi remembers when its last operation ended, so this survives a restart.
         info = stack.info()
-        return state, info.end_time if info else None
+        return state, info.end_time.replace(tzinfo=timezone.utc) if info and info.end_time else None
     return state, None
 
 
